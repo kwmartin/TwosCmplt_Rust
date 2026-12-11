@@ -503,7 +503,9 @@ impl TpSim {
                 match ft.next {
                     0 => qq = prev[pin(ft.p_d)],
                     1 => qq ^= prev[pin(ft.p_t)],
-                    _ => qq = if prev[pin(ft.p_l)] != 0 { prev[pin(ft.p_d)] } else { qq },
+                    2 => qq = if prev[pin(ft.p_l)] != 0 { prev[pin(ft.p_d)] } else { qq },
+                    // jk: Q ? ~K : J (lib/tp_sim.py NEXT)
+                    _ => qq = if qq != 0 { prev[pin(ft.p_k)] ^ 1 } else { prev[pin(ft.p_j)] },
                 }
                 if ft.clr >= 0 && at_edge(pin(ft.clr)) != 0 {
                     qq = 0;

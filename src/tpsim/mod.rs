@@ -60,7 +60,7 @@ pub struct GateType {
     pub trans: Vec<GateTrans>,
 }
 
-/// A flip-flop type: the next-state kind (0 = d, 1 = toggle, 2 = load_enable), the pin indices
+/// A flip-flop type: the next-state kind (0 = d, 1 = toggle, 2 = load_enable, 3 = jk), the pin indices
 /// (-1 = absent), the energies, hold, the data pins with their setup limits per edge.
 #[derive(Clone, Debug)]
 pub struct FFType {
@@ -69,6 +69,8 @@ pub struct FFType {
     pub p_d: i64,
     pub p_t: i64,
     pub p_l: i64,
+    pub p_j: i64,
+    pub p_k: i64,
     pub ck: i64,
     pub clr: i64,
     pub al_en: i64,
@@ -247,6 +249,8 @@ fn load_flop(f: &J) -> R<FFType> {
         p_d: i64v(get("pD")?),
         p_t: i64v(get("pT")?),
         p_l: i64v(get("pL")?),
+        p_j: i64v(get("pJ")?),
+        p_k: i64v(get("pK")?),
         ck: i64v(get("ck")?),
         clr: i64v(get("clr")?),
         al_en: i64v(get("alEn")?),
