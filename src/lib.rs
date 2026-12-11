@@ -40,6 +40,10 @@
 
 #![allow(non_snake_case)] // family names (csA3, slctBts, setNbits, toDbl, andR, ...) stay as in the other libraries
 
+pub mod yamlmini;
+pub mod archsim;
+pub mod jsonmini;
+
 use std::cmp::Ordering;
 use std::fmt;
 

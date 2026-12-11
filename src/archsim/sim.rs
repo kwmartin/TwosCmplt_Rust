@@ -1,0 +1,963 @@
+//! The simulation core: Python `Struct.run` (the combinational single pass), `Struct.step`
+//! (one clock period: logic from the inputs and register outputs, then the registers load at
+//! the falling edge of CLK) and `Struct.run_cycles` / `step_many`, with the settle loop, the
+//! clear/load priorities, the derived-clock rule and the two-phase Moore handling copied from
+//! `lib/arch_netlist.py` line for line.
+//!
+//! Representation (the speed choices summarised in `super`'s docs): all net values live in one
+//! flat `u64`-limb arena per evaluation; every bit reference was resolved to an absolute arena
+//! bit at load time; pin values handed to models and to register rules are plain `u64`s (any
+//! pin wider than 64 bits on a modelled or sequential cell is refused at load time — the
+//! widest model pin in the netlist set is 32 bits); values crossing a structural-body boundary
+//! (which reach 384 bits, e.g. `RC[15:0][23:0]`) are copied bit by bit straight between arenas,
+//! never materialised as an integer. Scratch buffers are allocated once per top-level call and
+//! reused across periods; the only per-period allocation is the returned row text.
+
+use super::models::{run_model, NO_PIN, PIdx};
+use super::reader::{Feed, InstPlan, Take};
+use crate::archsim::{get_bit, set_bit, CONST_NET, R};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+/// A compiled structural cell — immutable after `Struct::new` returns. Built by
+/// `super::reader`; the fields are internal, the accessors below are the public face.
+pub struct Struct {
+    pub path: PathBuf,
+    pub name: String,
+    pub use_models: bool,
+    pub(crate) order: Vec<String>,      // net names, intern order = id order
+    pub(crate) widths: HashMap<String, u32>,
+    pub(crate) net_id: HashMap<String, u32>,
+    pub(crate) dims: HashMap<String, (u32, u32)>,
+    pub(crate) offs: Vec<u32>,          // per net id: absolute bit offset in the arena
+    pub(crate) total_bits: u32,
+    pub(crate) arena_words: usize,
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+    pub(crate) plans: Vec<InstPlan>,
+    pub(crate) mainclk: HashSet<u32>,
+    pub(crate) midclk: HashSet<u32>,
+    pub(crate) pinvals_len: usize,
+}
+
+impl Struct {
+    /// Load and compile one structural cell file — Python's `Struct(ymlfile, use_models=True)`.
+    pub fn new(path: impl AsRef<Path>, use_models: bool) -> R<Rc<Struct>> {
+        Self::with_std28(path, use_models, None)
+    }
+
+    /// As `new`, with an explicit std28_lib root; `None` falls back to the environment variable
+    /// `TWOSCMLTPLIB_STD28`, then to `super::STD28_DEF`.
+    pub fn with_std28(
+        path: impl AsRef<Path>,
+        use_models: bool,
+        std28: Option<&str>,
+    ) -> R<Rc<Struct>> {
+        let root: PathBuf = match std28 {
+            Some(r) => r.into(),
+            None => std::env::var("TWOSCMLTPLIB_STD28")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from(super::STD28_DEF)),
+        };
+        let mut cache: HashMap<PathBuf, Rc<Struct>> = HashMap::new();
+        super::reader::load_cached(&root, &mut cache, path.as_ref(), use_models)
+    }
+
+    // ---- accessors ---------------------------------------------------------------------------
+
+    pub(crate) fn net_id_of(&self, nm: &str) -> Option<u32> {
+        self.net_id.get(nm).copied()
+    }
+    pub(crate) fn off_of(&self, id: u32) -> u32 {
+        self.offs[id as usize]
+    }
+    pub(crate) fn width_of_id(&self, id: u32) -> u32 {
+        self.widths[&self.order[id as usize]]
+    }
+    pub fn input_names(&self) -> &[String] {
+        &self.inputs
+    }
+    pub fn output_names(&self) -> &[String] {
+        &self.outputs
+    }
+    /// The pin table a parent builds for this cell when it is used as a structural body
+    /// (Python `cellPins`' file branch): inputs then outputs, (name, width).
+    pub fn in_pins(&self) -> Vec<(String, u32)> {
+        self.inputs
+            .iter()
+            .map(|nm| (nm.clone(), self.widths[nm]))
+            .collect()
+    }
+    pub fn out_pins(&self) -> Vec<(String, u32)> {
+        self.outputs
+            .iter()
+            .map(|nm| (nm.clone(), self.widths[nm]))
+            .collect()
+    }
+    pub fn width_of(&self, nm: &str) -> Option<u32> {
+        self.widths.get(nm).copied()
+    }
+    /// Debugging aid: every net as (name, width, absolute bit offset) in intern order —
+    /// the offsets must strictly increase by each width with no overlap.
+    pub fn net_layout(&self) -> Vec<(String, u32, u32)> {
+        self.order
+            .iter()
+            .enumerate()
+            .map(|(i, nm)| (nm.clone(), self.widths[nm], self.offs[i]))
+            .collect()
+    }
+
+    /// The declared 2-D shape of a bus net (`width: [a, b]`), when it has one.
+    pub fn dims_of(&self, nm: &str) -> Option<(u32, u32)> {
+        self.dims.get(nm).copied()
+    }
+    /// Every net bit the arena holds (for diagnostics and buffer sizing).
+    pub fn total_bits(&self) -> u32 {
+        self.total_bits
+    }
+    /// Every net, sorted by name with its width — the response-header order of the wire
+    /// protocol (Swift's `runRequest` lists `s.width.keys.sorted()`).
+    pub fn sorted_nets(&self) -> Vec<(&str, u32)> {
+        let mut v: Vec<(&str, u32)> = self
+            .order
+            .iter()
+            .map(|nm| (nm.as_str(), self.widths[nm]))
+            .collect();
+        v.sort_unstable_by_key(|(nm, _)| *nm);
+        v
+    }
+    /// `Struct.signed(r, net)`: a net's raw pattern as a two's-complement number (i128, so up
+    /// to 127 bits; the recorders pack 24-bit words instead of using this for wide buses).
+    pub fn signed_name(&self, limbs: &[u64], nm: &str) -> R<i128> {
+        let w = self
+            .width_of(nm)
+            .ok_or_else(|| format!("{}: no net {nm}", self.name))?;
+        Ok(super::signed_of(limbs, w))
+    }
+    /// A net's value inside an arena snapshot, as fresh limbs carrying exactly its `width`
+    /// bits (the arena limbs are shared between neighbouring nets, so the slice must be
+    /// masked — the hex rows are the raw unsigned patterns Python returns).
+    pub fn net_limbs(&self, arena: &[u64], nm: &str) -> R<Vec<u64>> {
+        let id = self
+            .net_id_of(nm)
+            .ok_or_else(|| format!("{}: no net {nm}", self.name))?;
+        let off = self.offs[id as usize];
+        let w = self.widths[nm];
+        let mut out = vec![0u64; (w as usize + 63) / 64];
+        for k in 0..w {
+            set_bit(&mut out, k as usize, get_bit(arena, (off + k) as usize));
+        }
+        Ok(out)
+    }
+}
+
+/// The chained state between periods: one value per sequential-register chunk (slot, numbered
+/// in plan order), each slot's remembered clock value and input slice for the derived-clock
+/// loads, and the Moore children's own states (flattened over the moore chunks).
+#[derive(Clone, Default)]
+pub struct State {
+    pub(crate) regs: Vec<u64>,
+    pub(crate) cprev: Vec<Option<i8>>,
+    pub(crate) dprev: Vec<Option<Vec<u64>>>,
+    pub(crate) subs: Vec<Option<Box<State>>>,
+}
+
+/// Where each plan's state lives inside a `State` (computed from the plan list; the plan order
+/// fixes the slot numbering, as Python's dict keys `(instance, i)` do implicitly).
+pub(crate) struct Layout {
+    seq_base: Vec<usize>,   // per plan: first register slot, usize::MAX when not sequential
+    child_base: Vec<usize>, // per plan: first child-state slot when the plan owns one
+                            // (a Moore child or a plain sub-step body), usize::MAX otherwise
+    n_seq: usize,
+    n_subs: usize,
+}
+
+fn layout(s: &Struct) -> Layout {
+    let mut seq_base = Vec::with_capacity(s.plans.len());
+    let mut child_base = Vec::with_capacity(s.plans.len());
+    let (mut ns, mut nu) = (0usize, 0usize);
+    for pl in s.plans.iter() {
+        if pl.seq {
+            seq_base.push(ns);
+            ns += pl.n;
+        } else {
+            seq_base.push(usize::MAX);
+        }
+        if pl.moore || pl.substep {
+            child_base.push(nu);
+            nu += pl.n;
+        } else {
+            child_base.push(usize::MAX);
+        }
+    }
+    Layout { seq_base, child_base, n_seq: ns, n_subs: nu }
+}
+
+
+// ---- the simulation primitives -----------------------------------------------------------------
+
+/// One evaluation's scratch: the arena (every net's bits) and the pin values (every instance
+/// chunk's pin table). Allocated once per top-level call and reused across periods.
+struct Bufs {
+    arena: Vec<u64>,
+    pinvals: Vec<u64>,
+}
+
+use super::reader::{Dir, RR, SubMaps};
+
+impl Struct {
+    fn bufs(&self) -> Bufs {
+        Bufs { arena: vec![0; self.arena_words], pinvals: vec![0; self.pinvals_len] }
+    }
+
+    /// Deposit one period's inputs, masked to each net's width (Python `v = {k: inp[k] & mask}`).
+    fn deposit(&self, b: &mut Bufs, ins: &[&[u64]]) -> R<()> {
+        if ins.len() != self.inputs.len() {
+            return Err(format!(
+                "{}: {} input values for {} inputs",
+                self.name,
+                ins.len(),
+                self.inputs.len()
+            ));
+        }
+        for (pos, nm) in self.inputs.iter().enumerate() {
+            let id = self.net_id[nm];
+            let off = self.offs[id as usize];
+            let w = self.widths[nm] as usize;
+            let vals = ins[pos];
+            for k in 0..w {
+                let vb = if (k >> 6) < vals.len() {
+                    (vals[k >> 6] >> (k & 63)) & 1
+                } else {
+                    0
+                };
+                set_bit(&mut b.arena, (off + k as u32) as usize, vb);
+            }
+        }
+        Ok(())
+    }
+
+    /// A pin value assembled from its bit references (Python `get`). Only ever called for pins
+    /// at most 64 bits wide — enforced at load time for every modelled or sequential cell.
+    #[inline]
+    fn gather(pa: &[u64], refs: &[RR]) -> u64 {
+        let mut v = 0u64;
+        for (pos, rr) in refs.iter().enumerate() {
+            debug_assert!(pos < 64, "a gathered pin must be at most 64 bits wide");
+            let bit = if rr.net == CONST_NET {
+                rr.val & 1
+            } else {
+                get_bit(pa, rr.abs as usize)
+            };
+            v |= (bit & 1) << pos;
+        }
+        v
+    }
+
+    /// An output value deposited onto its net bits (Python `put`): bit j lands on the j-th
+    /// reference of the connection.
+    #[inline]
+    fn put_pin(arena: &mut [u64], refs: &[RR], val: u64) {
+        for (j, rr) in refs.iter().enumerate() {
+            set_bit(arena, rr.abs as usize, (val >> j) & 1);
+        }
+    }
+
+    /// Feed one chunk's inputs into a structural body's own arena, bit by bit from this arena
+    /// (Python `_split` plus the kwarg binding): a body input fed straight from a parent pin,
+    /// one bit extracted from a comma pin, or left at zero when unwired.
+    fn feed_child(
+        &self,
+        sm: &SubMaps,
+        child: &Struct,
+        ca: &mut [u64],
+        pa: &[u64],
+        pl: &InstPlan,
+        i: usize,
+    ) {
+        for (k, f) in sm.feeds.iter().enumerate() {
+            let nm = &child.inputs[k];
+            let coff = child.offs[child.net_id[nm] as usize];
+            let cw = child.widths[nm] as usize;
+            match f {
+                Feed::Direct(pd) => {
+                    let ch = &pl.conns[*pd as usize].chunks[i];
+                    for (pos, rr) in ch.iter().enumerate() {
+                        if pos >= cw {
+                            break;
+                        }
+                        let bit = if rr.net == CONST_NET {
+                            rr.val & 1
+                        } else {
+                            get_bit(pa, rr.abs as usize)
+                        };
+                        set_bit(ca, (coff + pos as u32) as usize, bit);
+                    }
+                }
+                Feed::Bit { pd, shift } => {
+                    let v = Self::gather(pa, &pl.conns[*pd as usize].chunks[i]);
+                    set_bit(ca, coff as usize, (v >> *shift) & 1);
+                }
+                Feed::Zero => {}
+            }
+        }
+    }
+
+    /// Take a body's results back onto this arena (Python `_join` plus `put`'s output loop):
+    /// a direct take copies one body net bit for bit; a joined place puts each member of a
+    /// comma pin at its shift.
+    fn take_child(
+        &self,
+        sm: &SubMaps,
+        ca: &[u64],
+        pa: &mut [u64],
+        pl: &InstPlan,
+        i: usize,
+    ) {
+        for pd in 0..pl.conns.len() {
+            if pl.cell.pins[pd].dir != Dir::Out {
+                continue;
+            }
+            let Some(t) = sm.takes[pd].as_ref() else { continue };
+            let refs = &pl.conns[pd].chunks[i];
+            match t {
+                Take::Direct { off, w } => {
+                    for (j, rr) in refs.iter().enumerate() {
+                        if (j as u32) >= *w {
+                            break;
+                        }
+                        set_bit(pa, rr.abs as usize, get_bit(ca, (*off + j as u32) as usize));
+                    }
+                }
+                Take::Joined { parts } => {
+                    for (off, pw, shift) in parts.iter() {
+                        for bb in 0..*pw {
+                            let dst = *shift + bb;
+                            if (dst as usize) < refs.len() {
+                                set_bit(
+                                    pa,
+                                    refs[dst as usize].abs as usize,
+                                    get_bit(ca, (*off + bb) as usize),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- the combinational single pass (Python Struct.run) ----------------------------------------
+
+/// Per-sequential-plan rules resolved for one `step` call (the CLEAR/ALOAD/CLOCK pin names of
+/// the plan's model become pin-table indices here).
+struct SeqMeta {
+    clr: Option<PIdx>,
+    al: Option<(PIdx, PIdx)>, // (async-load pin, value pin)
+    clkpd: Option<PIdx>,
+}
+
+fn seq_metas(s: &Struct) -> Vec<SeqMeta> {
+    s.plans
+        .iter()
+        .map(|pl| {
+            let Some(sk) = pl.cell.seq_kind.as_ref().filter(|_| pl.seq) else {
+                return SeqMeta { clr: None, al: None, clkpd: None };
+            };
+            let id = sk.id();
+            SeqMeta {
+                clr: id.clear().and_then(|k| pl.cell.pin(k)).map(|i| i as PIdx),
+                al: id.aload().and_then(|(a, v)| {
+                    Some((pl.cell.pin(a)? as PIdx, pl.cell.pin(v)? as PIdx))
+                }),
+                clkpd: pl.cell.pin(id.clock()).map(|i| i as PIdx),
+            }
+        })
+        .collect()
+}
+
+impl Struct {
+    /// Evaluate the whole netlist once from the given inputs — Python's `Struct.run`: one pass
+    /// in instance-list order, sequential cells acting as their steady-state models, structural
+    /// bodies evaluated by their own combinational pass (no state anywhere). Every net's value.
+    pub fn run(&self, ins: &[&[u64]]) -> R<Vec<u64>> {
+        let mut b = self.bufs();
+        self.deposit(&mut b, ins)?;
+        self.traverse(&mut b)?;
+        Ok(b.arena)
+    }
+
+    /// The combinational pass over every plan (inputs assumed deposited in `b.arena`).
+    fn traverse(&self, b: &mut Bufs) -> R<()> {
+        for k in 0..self.plans.len() {
+            let pl = &self.plans[k];
+            for i in 0..pl.n {
+                let use_model = pl.cell.has_model && (self.use_models || !pl.cell.has_file);
+                if use_model {
+                    self.eval_plan_model(b, pl, i)?;
+                } else if let (Some(sm), Some(child)) = (&pl.submaps, pl.cell.sub.as_deref()) {
+                    let mut cb = child.bufs();
+                    self.feed_child(sm, child, &mut cb.arena, &b.arena, pl, i);
+                    child.traverse(&mut cb)?;
+                    self.take_child(sm, &cb.arena, &mut b.arena, pl, i);
+                } else {
+                    return Err(format!(
+                        "{}: {}: {} has neither a model nor a structural body",
+                        self.name, pl.name, pl.cell.name
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One modelled instance-chunk: gather the input pins, zero the output slots (a model that
+    /// does not write one leaves it at 0 rather than raising KeyError), run the model, scatter.
+    fn eval_plan_model(&self, b: &mut Bufs, pl: &InstPlan, i: usize) -> R<()> {
+        let base = (pl.base + i as u32 * pl.stride) as usize;
+        let stride = pl.stride as usize;
+        for pd in 0..pl.cell.pins.len() {
+            if pl.cell.pins[pd].dir == Dir::In {
+                let v = Self::gather(&b.arena, &pl.conns[pd].chunks[i]);
+                b.pinvals[base + pd] = v;
+            } else {
+                b.pinvals[base + pd] = 0;
+            }
+        }
+        let mk = pl
+            .cell
+            .mkind
+            .as_ref()
+            .expect("a modelled cell carries its compiled program");
+        run_model(mk, &mut b.pinvals[base..base + stride])?;
+        for pd in 0..pl.cell.pins.len() {
+            if pl.cell.pins[pd].dir == Dir::Out {
+                let v = b.pinvals[base + pd];
+                Self::put_pin(&mut b.arena, &pl.conns[pd].chunks[i], v);
+            }
+        }
+        Ok(())
+    }
+
+    /// Gather an instance-chunk's input pins into a stride-long slice (positions are the cell's
+    /// pin-table indices, as the SKind programs expect; the output positions stay 0).
+    fn gather_ins(&self, b: &Bufs, pl: &InstPlan, i: usize) -> Vec<u64> {
+        let mut v = vec![0u64; pl.stride as usize];
+        for pd in 0..pl.cell.pins.len() {
+            if pl.cell.pins[pd].dir == Dir::In {
+                v[pd] = Self::gather(&b.arena, &pl.conns[pd].chunks[i]);
+            }
+        }
+        v
+    }
+}
+
+// ---- the clocked period (Python Struct.step) ---------------------------------------------------
+
+/// One period's result: every net's value (an arena snapshot — Python's returned dict of all
+/// nets) and the next state.
+pub struct StepOut {
+    pub arena: Vec<u64>,
+    pub next: State,
+}
+
+impl Struct {
+    /// Materialise a structural body's input values as limb lists, straight from the parent
+    /// arena (the `_split(p, sub)` binding, width-safe: a table bus reaches 384 bits). An input
+    /// fed from a pin takes the pin's bits; a comma-pin member takes its single bit; an
+    /// unwired input stays zero, as a missing kwarg does in Python.
+    fn feed_to_limbs(&self, sm: &super::reader::SubMaps, child: &Struct, pa: &[u64], pl: &InstPlan, i: usize) -> Vec<Vec<u64>> {
+        sm.feeds
+            .iter()
+            .enumerate()
+            .map(|(k, f)| {
+                let nm = &child.inputs[k];
+                let w = child.widths[nm] as usize;
+                let mut vals = vec![0u64; (w + 63) / 64];
+                let put = |vals: &mut Vec<u64>, pos: usize, bit: u64| {
+                    if pos < w {
+                        vals[pos >> 6] |= (bit & 1) << (pos & 63);
+                    }
+                };
+                match f {
+                    Feed::Direct(pd) => {
+                        for (pos, rr) in pl.conns[*pd as usize].chunks[i].iter().enumerate() {
+                            let bit = if rr.net == CONST_NET {
+                                rr.val & 1
+                            } else {
+                                get_bit(pa, rr.abs as usize)
+                            };
+                            put(&mut vals, pos, bit);
+                        }
+                    }
+                    Feed::Bit { pd, shift } => {
+                        let v = Self::gather(pa, &pl.conns[*pd as usize].chunks[i]);
+                        put(&mut vals, 0, (v >> *shift) & 1);
+                    }
+                    Feed::Zero => {}
+                }
+                vals
+            })
+            .collect()
+    }
+
+    /// One period of a structural body: its inputs come from the parent arena (`src`, as the
+    /// `_split` binding) or nowhere at all (`None`, Python's `sub.step({}, ...)` Moore call);
+    /// its state comes from the incoming child slot (None = the empty dict, so the body's own
+    /// power-up rule fires). Returns the body's arena and its next state.
+    fn child_period(
+        &self,
+        pl: &InstPlan,
+        i: usize,
+        src: Option<&[u64]>,
+        orig: Option<&State>,
+    ) -> R<(Vec<u64>, State)> {
+        let child = pl
+            .cell
+            .sub
+            .as_deref()
+            .expect("a body-backed plan has its body loaded");
+        let sm = pl
+            .submaps
+            .as_ref()
+            .expect("a body-backed plan resolves its wiring at load time");
+        let ins: Vec<Vec<u64>> = match src {
+            Some(pa) => self.feed_to_limbs(sm, child, pa, pl, i),
+            None => vec![Vec::new(); child.inputs.len()],
+        };
+        let refs: Vec<&[u64]> = ins.iter().map(Vec::as_slice).collect();
+        let o = child.step(&refs, orig)?;
+        Ok((o.arena, o.next))
+    }
+
+    /// One full evaluation pass (Python `evaluate(forced)`): the arena restarts from the
+    /// inputs, then the sequential outputs, the Moore children's state-driven outputs and the
+    /// remaining instances in list order write their results. `subst` collects the children's
+    /// next states (Python's `subst` dict, merged into `nxt`); `moore_out` caches the Moore
+    /// children's evaluate-phase arenas — a function of their state alone under empty inputs,
+    /// so within one period the repeats Python recomputes are cached (same values, less work).
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate(
+        &self,
+        b: &mut Bufs,
+        l: &Layout,
+        ins: &[&[u64]],
+        st: &[u64],
+        forced: &[Option<u64>],
+        child_orig: &[Option<Box<State>>],
+        moore_out: &mut Vec<Option<Vec<u64>>>,
+        subst: &mut Vec<Option<State>>,
+    ) -> R<()> {
+        b.arena.fill(0);
+        self.deposit(b, ins)?;
+        // 1. the sequential cells: outputs from the stored value, an active clear/load overlaying
+        for k in 0..self.plans.len() {
+            let pl = &self.plans[k];
+            if !pl.seq {
+                continue;
+            }
+            let sk = pl.cell.seq_kind.as_ref().expect("a seq plan carries its rule");
+            let trace = std::env::var_os("ARCHSIM_TRACE").is_some();
+            for i in 0..pl.n {
+                let slot = l.seq_base[k] + i;
+                let val = forced[slot].unwrap_or(st[slot]);
+                if trace {
+                    eprintln!("TRACE eval: {} slot {slot} forced {:?} st {} -> {val:x}", pl.name, forced[slot], st[slot]);
+                }
+                let qp = sk.qp_pin();
+                if qp != NO_PIN {
+                    let v = sk.q_value(val);
+                    Self::put_pin(&mut b.arena, &pl.conns[qp as usize].chunks[i], v);
+                }
+                let qn = sk.qn_pin();
+                if qn != NO_PIN {
+                    if let Some(v) = sk.qn_value(val) {
+                        Self::put_pin(&mut b.arena, &pl.conns[qn as usize].chunks[i], v);
+                    }
+                }
+            }
+        }
+        // 2. the Moore children: their outputs depend on their state only
+        for k in 0..self.plans.len() {
+            let pl = &self.plans[k];
+            if !pl.moore {
+                continue;
+            }
+            let sm = pl.submaps.as_ref().expect("a Moore child resolves its wiring");
+            for i in 0..pl.n {
+                let cs = l.child_base[k] + i;
+                if moore_out[cs].is_none() {
+                    let (ca, _next_discarded) =
+                        self.child_period(pl, i, None, child_orig[cs].as_deref())?;
+                    moore_out[cs] = Some(ca);
+                }
+                let ca = moore_out[cs].as_ref().expect("just filled");
+                self.take_child(sm, ca, &mut b.arena, pl, i);
+            }
+        }
+        // 3. the rest, in instance-list order
+        for k in 0..self.plans.len() {
+            let pl = &self.plans[k];
+            if pl.seq || pl.moore {
+                continue;
+            }
+            for i in 0..pl.n {
+                let use_model = pl.cell.has_model && (self.use_models || !pl.cell.has_file);
+                if use_model {
+                    self.eval_plan_model(b, pl, i)?;
+                } else if pl.submaps.is_some() && pl.cell.sub.is_some() {
+                    let cs = l.child_base[k] + i;
+                    let (ca, cnext) =
+                        self.child_period(pl, i, Some(&b.arena), child_orig[cs].as_deref())?;
+                    let sm = pl.submaps.as_ref().unwrap();
+                    self.take_child(sm, &ca, &mut b.arena, pl, i);
+                    subst[cs] = Some(cnext);
+                } else {
+                    return Err(format!(
+                        "{}: {}: {} has neither a model nor a structural body",
+                        self.name, pl.name, pl.cell.name
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One settling half-period (Python `settle(half)`): evaluate up to eight times until an
+/// iteration changes nothing, applying between evaluations the active clears (force 0), the
+/// active async loads, and the derived-clock loads (a boundary only when the register's clock
+/// net fell since the last evaluation, taking its input from the remembered previous period);
+/// then remember every clocked register's clock value and input slice for the next edge.
+#[allow(clippy::too_many_arguments)]
+fn settle_half_impl(
+    s: &Struct,
+    b: &mut Bufs,
+    l: &Layout,
+    ins: &[&[u64]],
+    st: &mut [u64],
+    forced: &mut [Option<u64>],
+    cprev: &mut [Option<i8>],
+    dprev: &mut [Option<Vec<u64>>],
+    child_orig: &[Option<Box<State>>],
+    moore_out: &mut Vec<Option<Vec<u64>>>,
+    subst: &mut Vec<Option<State>>,
+    metas: &[SeqMeta],
+) -> R<()> {
+    let mut loaded = vec![false; st.len()];
+    let trace = std::env::var_os("ARCHSIM_TRACE").is_some();
+    for _ in 0..8 {
+        s.evaluate(b, l, ins, st, forced, child_orig, moore_out, subst)?;
+        let mut changed = false;
+        for k in 0..s.plans.len() {
+            let pl = &s.plans[k];
+            if !pl.seq {
+                continue;
+            }
+            let meta = &metas[k];
+            let sk = pl.cell.seq_kind.as_ref().expect("a seq plan carries its rule");
+            for i in 0..pl.n {
+                let slot = l.seq_base[k] + i;
+                // an active clear forces the output to 0 within the period
+                if let Some(cp) = meta.clr {
+                    if trace {
+                        eprintln!(
+                            "TRACE settle: {} slot {slot} clr pin {cp} value {} forced {:?} st {}",
+                            pl.name,
+                            Struct::gather(&b.arena, &pl.conns[cp as usize].chunks[i]),
+                            forced[slot],
+                            st[slot]
+                        );
+                    }
+                    if Struct::gather(&b.arena, &pl.conns[cp as usize].chunks[i]) != 0
+                        && forced[slot] != Some(0)
+                    {
+                        forced[slot] = Some(0);
+                        changed = true;
+                    }
+                }
+                // an active async load holds the value pin's value
+                if let Some((ip, vp)) = meta.al {
+                    let initv = Struct::gather(&b.arena, &pl.conns[ip as usize].chunks[i]);
+                    if initv != 0 {
+                        let val = Struct::gather(&b.arena, &pl.conns[vp as usize].chunks[i]);
+                        if forced[slot] != Some(val) {
+                            forced[slot] = Some(val);
+                            changed = true;
+                        }
+                    }
+                }
+                // the derived clock: loads at a boundary only when its clock net fell
+                if let (Some(nets), Some(cp)) = (&pl.clk, meta.clkpd) {
+                    if let Some(netid) = nets.get(i).copied().flatten() {
+                        // a constant clock net is never in mainclk/midclk, as Python's name
+                        // comparison against {'CLK', ...} never sees '1' either
+                        if !s.mainclk.contains(&netid)
+                            && !s.midclk.contains(&netid)
+                            && !loaded[slot]
+                            && cprev[slot] == Some(1)
+                            && Struct::gather(&b.arena, &pl.conns[cp as usize].chunks[i]) == 0
+                        {
+                            let empty: &[u64] = &[];
+                            let dp = dprev[slot].as_ref().map_or(empty, |v| v.as_slice());
+                            st[slot] = sk.next(dp, st[slot]);
+                            loaded[slot] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // remember clock and input values at the end of this half for the next edge
+    for k in 0..s.plans.len() {
+        let pl = &s.plans[k];
+        if !pl.seq {
+            continue;
+        }
+        if let Some(cp) = metas[k].clkpd {
+            for i in 0..pl.n {
+                let slot = l.seq_base[k] + i;
+                let cv = Struct::gather(&b.arena, &pl.conns[cp as usize].chunks[i]);
+                cprev[slot] = Some((cv != 0) as i8);
+                dprev[slot] = Some(s.gather_ins(b, pl, i));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Struct {
+    #[allow(clippy::too_many_arguments)]
+    fn settle_half(
+        &self,
+        b: &mut Bufs,
+        l: &Layout,
+        ins: &[&[u64]],
+        st: &mut [u64],
+        forced: &mut [Option<u64>],
+        cprev: &mut [Option<i8>],
+        dprev: &mut [Option<Vec<u64>>],
+        child_orig: &[Option<Box<State>>],
+        moore_out: &mut Vec<Option<Vec<u64>>>,
+        subst: &mut Vec<Option<State>>,
+        metas: &[SeqMeta],
+    ) -> R<()> {
+        settle_half_impl(
+            self, b, l, ins, st, forced, cprev, dprev, child_orig, moore_out, subst, metas,
+        )
+    }
+
+    /// One clock period (designer's rule, 2026-11-27, exactly as Python's `Struct.step`): the
+    /// logic runs from the inputs and the register outputs, then the registers load at the
+    /// falling edge of CLK. CLK-domain registers (clock through buffers from the CLK input)
+    /// load every period; a derived-clock register loads at a boundary only when its clock net
+    /// falls, from the period before the edge; an active clear (R / INIT high) forces the
+    /// output to 0 within the period; registers on the complement of CLK load once at the
+    /// rising edge, between the two settling halves.
+    pub fn step(&self, ins: &[&[u64]], state: Option<&State>) -> R<StepOut> {
+        let l = layout(self);
+        let mut b = self.bufs();
+        b.arena.fill(0);
+        self.deposit(&mut b, ins)?;
+        let metas = seq_metas(self);
+        let n = l.n_seq;
+        let mut st: Vec<u64> = state
+            .map(|s| s.regs.clone())
+            .unwrap_or_else(|| vec![0; n]);
+        // Power-up (the diglib28_vl.v initial blocks): DG_DX_4X2 starts at D0, the KM_REGS*
+        // banks at SET_, DG_LER_4X2 at D — read from this period's deposited inputs; every
+        // other flip-flop starts at 0.
+        if state.is_none() {
+            for k in 0..self.plans.len() {
+                let pl = &self.plans[k];
+                if !pl.seq {
+                    continue;
+                }
+                let sk = pl.cell.seq_kind.as_ref().expect("a seq plan carries its rule");
+                let Some(pw) = sk.powerup() else { continue };
+                for i in 0..pl.n {
+                    let mut v = 0u64;
+                    for (j, rr) in pl.conns[pw as usize].chunks[i].iter().enumerate() {
+                        debug_assert!(j < 64);
+                        let bit = if rr.net == CONST_NET {
+                            rr.val & 1
+                        } else {
+                            get_bit(&b.arena, rr.abs as usize)
+                        };
+                        v |= (bit & 1) << j;
+                    }
+                    st[l.seq_base[k] + i] = v;
+                }
+            }
+        }
+        let mut cprev: Vec<Option<i8>> = state
+            .map(|s| s.cprev.clone())
+            .unwrap_or_else(|| vec![None; n]);
+        let mut dprev: Vec<Option<Vec<u64>>> = state
+            .map(|s| s.dprev.clone())
+            .unwrap_or_else(|| vec![None; n]);
+        // The children's incoming states: every child call inside one period reads THESE (as
+        // Python's repeated `state.get(key, {})` does); results collect separately.
+        let mut child_orig: Vec<Option<Box<State>>> = vec![None; l.n_subs];
+        if let Some(s) = state {
+            for idx in 0..l.n_subs.min(s.subs.len()) {
+                child_orig[idx] = s.subs[idx].clone();
+            }
+        }
+        let mut forced = vec![None; n];
+        let mut subst: Vec<Option<State>> = vec![None; l.n_subs];
+        let mut moore_out: Vec<Option<Vec<u64>>> = vec![None; l.n_subs];
+
+        // first half: CLK low, after the falling edge
+        self.settle_half(
+            &mut b, &l, ins, &mut st, &mut forced, &mut cprev, &mut dprev,
+            &child_orig, &mut moore_out, &mut subst, &metas,
+        )?;
+        // the rising edge: registers on the complement of CLK load (their clock net fell
+        // mid-period, into the second half)
+        let mids: Vec<usize> = (0..self.plans.len())
+            .filter(|&k| {
+                self.plans[k].seq
+                    && self.plans[k]
+                        .clk
+                        .as_ref()
+                        .and_then(|nets| nets.first().copied().flatten())
+                        .map_or(false, |id| self.midclk.contains(&id))
+            })
+            .collect();
+        if !mids.is_empty() {
+            for &k in mids.iter() {
+                let pl = &self.plans[k];
+                let sk = pl.cell.seq_kind.as_ref().expect("a seq plan carries its rule");
+                for i in 0..pl.n {
+                    let slot = l.seq_base[k] + i;
+                    let empty: &[u64] = &[];
+                    let dp = dprev[slot].as_ref().map_or(empty, |v| v.as_slice());
+                    let cur = forced[slot].unwrap_or(st[slot]);
+                    st[slot] = sk.next(dp, cur);
+                }
+            }
+            // second half: CLK high
+            self.settle_half(
+                &mut b, &l, ins, &mut st, &mut forced, &mut cprev, &mut dprev,
+                &child_orig, &mut moore_out, &mut subst, &metas,
+            )?;
+        }
+
+        // ---- the next state ------------------------------------------------------------------
+        let mut nr = vec![0u64; n];
+        let mut ncp = vec![None; n];
+        let mut ndp: Vec<Option<Vec<u64>>> = vec![None; n];
+        for k in 0..self.plans.len() {
+            let pl = &self.plans[k];
+            if !pl.seq {
+                continue;
+            }
+            let sk = pl.cell.seq_kind.as_ref().expect("a seq plan carries its rule");
+            for i in 0..pl.n {
+                let slot = l.seq_base[k] + i;
+                let cur = forced[slot].unwrap_or(st[slot]);
+                let net_at = |nets: &Option<Vec<Option<u32>>>| -> Option<u32> {
+                    nets.as_ref().and_then(|v| v.get(i).copied().flatten())
+                };
+                let in_main = match &pl.clk {
+                    None => true, // no clock pin: the CLK-domain branch loads it every period
+                    Some(_) => net_at(&pl.clk)
+                        .map_or(false, |id| self.mainclk.contains(&id)),
+                };
+                if in_main {
+                    let p = self.gather_ins(&b, pl, i);
+                    nr[slot] = sk.next(&p, cur);
+                } else {
+                    nr[slot] = cur; // already handled this period (mid or derived clock)
+                    let in_mid = net_at(&pl.clk)
+                        .map_or(false, |id| self.midclk.contains(&id));
+                    if !in_mid {
+                        ncp[slot] = cprev[slot];
+                        ndp[slot] = dprev[slot].clone();
+                    }
+                }
+            }
+        }
+        let mut nsubs = vec![None; l.n_subs];
+        for k in 0..self.plans.len() {
+            let pl = &self.plans[k];
+            if pl.moore {
+                // the children's next states, from the settled inputs and their incoming state
+                for i in 0..pl.n {
+                    let cs = l.child_base[k] + i;
+                    let (_out, cnext) =
+                        self.child_period(pl, i, Some(&b.arena), child_orig[cs].as_deref())?;
+                    nsubs[cs] = Some(Box::new(cnext));
+                }
+            } else if pl.substep {
+                for i in 0..pl.n {
+                    let cs = l.child_base[k] + i;
+                    nsubs[cs] = subst[cs].take().map(Box::new); // the last capture wins
+                }
+            }
+        }
+        Ok(StepOut { arena: b.arena.clone(), next: State { regs: nr, cprev: ncp, dprev: ndp, subs: nsubs } })
+    }
+
+    // ---- whole runs and rows -------------------------------------------------------------------
+
+    /// The nets a request keeps: `save` by name (unknown refused, as Swift's runRequest does),
+    /// or every net sorted by name when it is None.
+    fn resolve_save(&self, save: Option<&[String]>) -> R<Vec<(String, u32)>> {
+        match save {
+            None => Ok(self.sorted_nets().into_iter().map(|(nm, w)| (nm.to_string(), w)).collect()),
+            Some(names) => names
+                .iter()
+                .map(|nm| {
+                    let w = self.width_of(nm).ok_or_else(|| format!("{} has no net {nm}", self.name))?;
+                    Ok((nm.clone(), w))
+                })
+                .collect(),
+        }
+    }
+
+    /// One period's row: each requested net's raw pattern as lowercase hex (Python f"{x:x}").
+    fn row_of(&self, arena: &[u64], nets: &[(String, u32)]) -> R<Vec<String>> {
+        nets.iter()
+            .map(|(nm, _)| {
+                let limbs = self.net_limbs(arena, nm)?;
+                Ok(crate::archsim::limbs_to_hex(&limbs))
+            })
+            .collect()
+    }
+
+    /// Whole runs from the empty state (or a given start state), chained period to period —
+    /// Python `run_cycles`. One row of hex values per period.
+    pub fn run_cycles(&self, seq: &[Vec<Vec<u64>>], save: Option<&[String]>, state: Option<&State>) -> R<Vec<Vec<String>>> {
+        let nets = self.resolve_save(save)?;
+        let mut rows = Vec::with_capacity(seq.len());
+        let mut st = state.cloned();
+        for per in seq.iter() {
+            let refs: Vec<&[u64]> = per.iter().map(Vec::as_slice).collect();
+            let o = self.step(&refs, st.as_ref())?;
+            rows.push(self.row_of(&o.arena, &nets)?);
+            st = Some(o.next);
+        }
+        Ok(rows)
+    }
+
+    /// Every period stepped from the EMPTY state — Python `step_many` (a multiplier checked
+    /// over many inputs, say). One row of hex values per input.
+    pub fn run_steps(&self, seq: &[Vec<Vec<u64>>], save: Option<&[String]>) -> R<Vec<Vec<String>>> {
+        let nets = self.resolve_save(save)?;
+        let mut rows = Vec::with_capacity(seq.len());
+        for per in seq.iter() {
+            let refs: Vec<&[u64]> = per.iter().map(Vec::as_slice).collect();
+            let o = self.step(&refs, None)?;
+            rows.push(self.row_of(&o.arena, &nets)?);
+        }
+        Ok(rows)
+    }
+}
