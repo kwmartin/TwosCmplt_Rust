@@ -598,7 +598,7 @@ impl TpSim {
                     let e = self.l_in_off[li + 1];
                     let mut ins = [0u32; 64];
                     ins[..e - b].copy_from_slice(&self.l_ins[b..e]);
-                    let s = state_of(&self.v, &ins);
+                    let s = state_of(&self.v, &ins[..e - b]);
                     if g.has_oh && (s & g.oh_mask).count_ones() != 1 {
                         return Err(format!(
                             "MissingData: {} ({}): selects not one-hot at power-up; no start value for its output",
@@ -648,11 +648,11 @@ impl TpSim {
             let e = self.l_in_off[li + 1];
             let mut ins = [0u32; 64];
             ins[..e - b].copy_from_slice(&self.l_ins[b..e]);
-            let s = state_of(&self.v, &ins);
+            let s = state_of(&self.v, &ins[..e - b]);
             if g.has_oh && (s & g.oh_mask).count_ones() != 1 {
                 // no select (or two) on: the output floats and keeps its value; the input changes wait
                 if base < 0 {
-                    self.pend[li] = state_of(&self.old, &ins) as i64;
+                    self.pend[li] = state_of(&self.old, &ins[..e - b]) as i64;
                 }
                 for k in self.l_out_off[li]..self.l_out_off[li + 1] {
                     let n = self.l_outs[k] as usize;
@@ -697,7 +697,7 @@ impl TpSim {
                     }
                 }
             } else {
-                cur = state_of(&self.old, &ins);
+                cur = state_of(&self.old, &ins[..e - b]);
                 for i in 0..e - b {
                     let ii = ins[i] as usize;
                     if self.in_t(ii) {
