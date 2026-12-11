@@ -43,6 +43,7 @@
 pub mod yamlmini;
 pub mod archsim;
 pub mod jsonmini;
+pub mod tpsim;
 
 use std::cmp::Ordering;
 use std::fmt;
