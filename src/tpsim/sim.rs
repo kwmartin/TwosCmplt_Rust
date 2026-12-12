@@ -211,11 +211,18 @@ fn state_of(a: &[u8], ins: &[u32]) -> u64 {
 }
 
 /// The halfId stamp (TpJulia.jl `setT!`, lines 363-369): t_stamp[n] == half_id marks "changed
-/// in this half"; n is pushed to t_list once per net per half.
-fn set_t(t_stamp: &mut [i64], t_val: &mut [f64], t_list: &mut Vec<u32>, half_id: i64, n: usize, x: f64) {
+/// in this half"; n is pushed to t_list once per net per half. The leaves n drives are marked
+/// changed (d_stamp = half_id) at the same time (TpJulia d182283), so a gate none of whose inputs
+/// changed is skipped in `half` without reading its inputs.
+#[allow(clippy::too_many_arguments)]
+fn set_t(t_stamp: &mut [i64], t_val: &mut [f64], t_list: &mut Vec<u32>, fo_off: &[usize], fo: &[u32],
+         d_stamp: &mut [i64], half_id: i64, n: usize, x: f64) {
     if t_stamp[n] != half_id {
         t_stamp[n] = half_id;
         t_list.push(n as u32);
+        for &li in &fo[fo_off[n]..fo_off[n + 1]] {
+            d_stamp[li as usize] = half_id;
+        }
     }
     t_val[n] = x;
 }
@@ -288,6 +295,13 @@ pub struct TpSim {
     pub t_val: Vec<f64>,
     pub t_list: Vec<u32>,
     pub half_id: i64,
+    /// Per gate leaf: leakage of one half in its current input state (NaN = not known).
+    pub lk_half: Vec<f64>,
+    /// Fan-out: net n drives leaves fo[fo_off[n]..fo_off[n + 1]] (a leaf on two pins is listed twice).
+    pub fo_off: Vec<usize>,
+    pub fo: Vec<u32>,
+    /// Per leaf: == half_id when one of its inputs has changed in this half.
+    pub d_stamp: Vec<i64>,
     /// Net -> time of its last change on the run's time axis (ps from the run's start).
     pub last: Vec<f64>,
     pub t0: f64,
@@ -375,6 +389,21 @@ impl TpSim {
         let mi = gates.iter().map(|g| g.nin as usize).max().unwrap_or(1);
         let mo = gates.iter().map(|g| g.nout as usize).max().unwrap_or(1);
         let n_syms = syms.len();
+        let mut fo_off = vec![0usize; n_nets + 1];
+        for &n in &l_ins {
+            fo_off[n as usize + 1] += 1;
+        }
+        for n in 0..n_nets {
+            fo_off[n + 1] += fo_off[n];
+        }
+        let mut fo = vec![0u32; l_ins.len()];
+        let mut pos = fo_off.clone();
+        for li in 0..n_leaves {
+            for &n in &l_ins[l_in_off[li]..l_in_off[li + 1]] {
+                fo[pos[n as usize]] = li as u32;
+                pos[n as usize] += 1;
+            }
+        }
         Ok(TpSim {
             r: r.clone(),
             gates,
@@ -400,6 +429,10 @@ impl TpSim {
             t_val: vec![0.0; n_nets],
             t_list: Vec::new(),
             half_id: 0,
+            lk_half: vec![f64::NAN; n_leaves],
+            fo_off,
+            fo,
+            d_stamp: vec![0i64; n_leaves],
             last: vec![f64::NEG_INFINITY; n_nets],
             t0: 0.0,
             period: 0,
@@ -606,6 +639,7 @@ impl TpSim {
                         ));
                     }
                     gate_out(&mut self.v, &self.l_outs, self.l_out_off[li], g, s, &self.r.leaves[li].name)?;
+                    self.lk_half[li] = g.leak[s as usize] * self.per / 2.0 * 1e-6;
                 }
             }
             std::mem::swap(&mut self.v, &mut self.old);
@@ -625,13 +659,13 @@ impl TpSim {
             let n = net as usize;
             if self.old[n] != self.v[n] {
                 if isclk == 1 {
-                    set_t(&mut self.t_stamp, &mut self.t_val, &mut self.t_list, self.half_id, n, t_start);
+                    set_t(&mut self.t_stamp, &mut self.t_val, &mut self.t_list, &self.fo_off, &self.fo, &mut self.d_stamp, self.half_id, n, t_start);
                 } else {
                     let tt = tin[bus as usize];
                     if tt.is_nan() {
                         return Err(format!("MissingData: input {}: no change time", self.r.net_names[n]));
                     }
-                    set_t(&mut self.t_stamp, &mut self.t_val, &mut self.t_list, self.half_id, n, tt);
+                    set_t(&mut self.t_stamp, &mut self.t_val, &mut self.t_list, &self.fo_off, &self.fo, &mut self.d_stamp, self.half_id, n, tt);
                 }
                 self.e_inputs += self.hv2 * self.load[n];
                 add_leaf(&mut self.leaf_touched, &mut self.leaf_e, self.n_leaves, SW, self.hv2 * self.load[n]);
@@ -644,6 +678,17 @@ impl TpSim {
             }
             let g = &self.gates[self.l_type[li]];
             let base = self.pend[li];
+            if base < 0 && self.d_stamp[li] != self.half_id && !self.lk_half[li].is_nan() {
+                // no input changed this half: outputs and leakage as before (TpJulia d182283)
+                let el = self.lk_half[li];
+                for k in self.l_out_off[li]..self.l_out_off[li + 1] {
+                    let n = self.l_outs[k] as usize;
+                    self.v[n] = self.old[n];
+                }
+                self.e_leak += el;
+                add_leaf(&mut self.leaf_touched, &mut self.leaf_e, li, LK, el);
+                continue;
+            }
             let b = self.l_in_off[li];
             let e = self.l_in_off[li + 1];
             let mut ins = [0u32; 64];
@@ -681,6 +726,7 @@ impl TpSim {
             }
             self.e_leak += el;
             add_leaf(&mut self.leaf_touched, &mut self.leaf_e, li, LK, el);
+            self.lk_half[li] = el;
             let mut cur;
             let mut nc = 0usize;
             if base >= 0 {
@@ -855,7 +901,7 @@ impl TpSim {
                             self.r.leaves[li].name, g.name
                         ));
                     }
-                    set_t(&mut self.t_stamp, &mut self.t_val, &mut self.t_list, self.half_id, n, self.out_t[k]);
+                    set_t(&mut self.t_stamp, &mut self.t_val, &mut self.t_list, &self.fo_off, &self.fo, &mut self.d_stamp, self.half_id, n, self.out_t[k]);
                 } else if !self.out_t[k].is_nan() {
                     self.n_glitch += 1;
                 }
@@ -949,7 +995,7 @@ impl TpSim {
                         lf.name, lf.sym
                     ));
                 }
-                set_t(&mut self.t_stamp, &mut self.t_val, &mut self.t_list, self.half_id, n, tq + d);
+                set_t(&mut self.t_stamp, &mut self.t_val, &mut self.t_list, &self.fo_off, &self.fo, &mut self.d_stamp, self.half_id, n, tq + d);
                 self.e_flop_nets += self.hv2 * self.load[n];
                 add_leaf(&mut self.leaf_touched, &mut self.leaf_e, li, SW, self.hv2 * self.load[n]);
             }
