@@ -1475,6 +1475,7 @@ fn assemble_struct(l: Loader) -> R<Rc<super::Struct>> {
         mainclk: l.mainclk,
         midclk: l.midclk,
         pinvals_len: cursor as usize,
+        rt: Default::default(),
     }))
 }
 

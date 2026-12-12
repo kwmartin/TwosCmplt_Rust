@@ -16,7 +16,9 @@
 use super::models::{run_model, NO_PIN, PIdx};
 use super::reader::{Feed, InstPlan, Take};
 use crate::archsim::{get_bit, set_bit, CONST_NET, R};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -39,6 +41,46 @@ pub struct Struct {
     pub(crate) mainclk: HashSet<u32>,
     pub(crate) midclk: HashSet<u32>,
     pub(crate) pinvals_len: usize,
+    /// Run-time memory, filled on first use (the plan list is fixed once loaded): the state
+    /// layout and register metadata (were recomputed on every step), one spare scratch buffer,
+    /// and the sub-cell result cache (`SubCache`, as Swift's callSub).
+    pub(crate) rt: Runtime,
+}
+
+/// See `Struct::rt`.
+#[derive(Default)]
+pub(crate) struct Runtime {
+    lay: OnceCell<Layout>,
+    metas: OnceCell<Vec<SeqMeta>>,
+    spare: RefCell<Option<Bufs>>,
+    cache: RefCell<Vec<[SubSlot; 4]>>,
+    tick: Cell<u64>,
+}
+
+/// One remembered call of a sub-cell (one child-state slot of the parent): a sub-cell's period
+/// depends only on its inputs and its incoming state, so the same inputs and the same state
+/// object give the same arena and next state. The state is matched by identity (`Rc::ptr_eq`):
+/// a next state equal to the incoming one is the incoming object itself (`child_period`), so
+/// repeated states keep one object, as Swift's `same`/recycle does.
+#[derive(Default)]
+struct SubSlot {
+    valid: bool,
+    used: u64,
+    ins: Vec<Vec<u64>>,
+    state: Option<Rc<State>>,
+    arena: Option<Rc<Vec<u64>>>,
+    next: Option<Rc<State>>,
+}
+
+/// ARCHSIM_TRACE (trace lines on stderr) and ARCH_NOCACHE (the sub-cell cache off, to measure
+/// it), read once.
+fn trace_on() -> bool {
+    static T: OnceLock<bool> = OnceLock::new();
+    *T.get_or_init(|| std::env::var_os("ARCHSIM_TRACE").is_some())
+}
+fn cache_on() -> bool {
+    static C: OnceLock<bool> = OnceLock::new();
+    *C.get_or_init(|| std::env::var_os("ARCH_NOCACHE").is_none())
 }
 
 impl Struct {
@@ -155,12 +197,12 @@ impl Struct {
 /// The chained state between periods: one value per sequential-register chunk (slot, numbered
 /// in plan order), each slot's remembered clock value and input slice for the derived-clock
 /// loads, and the Moore children's own states (flattened over the moore chunks).
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct State {
     pub(crate) regs: Vec<u64>,
     pub(crate) cprev: Vec<Option<i8>>,
     pub(crate) dprev: Vec<Option<Vec<u64>>>,
-    pub(crate) subs: Vec<Option<Box<State>>>,
+    pub(crate) subs: Vec<Option<Rc<State>>>,
 }
 
 /// Where each plan's state lives inside a `State` (computed from the plan list; the plan order
@@ -171,6 +213,15 @@ pub(crate) struct Layout {
                             // (a Moore child or a plain sub-step body), usize::MAX otherwise
     n_seq: usize,
     n_subs: usize,
+}
+
+impl Struct {
+    fn lay(&self) -> &Layout {
+        self.rt.lay.get_or_init(|| layout(self))
+    }
+    fn metas(&self) -> &[SeqMeta] {
+        self.rt.metas.get_or_init(|| seq_metas(self))
+    }
 }
 
 fn layout(s: &Struct) -> Layout {
@@ -511,9 +562,10 @@ impl Struct {
         &self,
         pl: &InstPlan,
         i: usize,
+        cs: usize,
         src: Option<&[u64]>,
-        orig: Option<&State>,
-    ) -> R<(Vec<u64>, State)> {
+        orig: Option<&Rc<State>>,
+    ) -> R<(Rc<Vec<u64>>, Rc<State>)> {
         let child = pl
             .cell
             .sub
@@ -527,9 +579,53 @@ impl Struct {
             Some(pa) => self.feed_to_limbs(sm, child, pa, pl, i),
             None => vec![Vec::new(); child.inputs.len()],
         };
+        let use_cache = cache_on();
+        let tick = self.rt.tick.get() + 1;
+        self.rt.tick.set(tick);
+        if use_cache {
+            let mut c = self.rt.cache.borrow_mut();
+            if c.len() < self.lay().n_subs {
+                c.resize_with(self.lay().n_subs, Default::default);
+            }
+            for z in c[cs].iter_mut() {
+                let same_state = match (&z.state, orig) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                    _ => false,
+                };
+                if z.valid && same_state && z.ins == ins {
+                    z.used = tick;
+                    return Ok((z.arena.clone().unwrap(), z.next.clone().unwrap()));
+                }
+            }
+        }
         let refs: Vec<&[u64]> = ins.iter().map(Vec::as_slice).collect();
-        let o = child.step(&refs, orig)?;
-        Ok((o.arena, o.next))
+        let o = child.step(&refs, orig.map(|r| &**r))?;
+        // one object per distinct state: a next state equal to the incoming one IS that object
+        let next = match orig {
+            Some(s) if **s == o.next => s.clone(),
+            _ => Rc::new(o.next),
+        };
+        let arena = Rc::new(o.arena);
+        if use_cache {
+            let mut c = self.rt.cache.borrow_mut();
+            let slots = &mut c[cs];
+            let mut z = 0; // the least recently used slot, an empty one first
+            for t in 1..4 {
+                if (slots[t].valid, slots[t].used) < (slots[z].valid, slots[z].used) {
+                    z = t;
+                }
+            }
+            slots[z] = SubSlot {
+                valid: true,
+                used: tick,
+                ins,
+                state: orig.cloned(),
+                arena: Some(arena.clone()),
+                next: Some(next.clone()),
+            };
+        }
+        Ok((arena, next))
     }
 
     /// One full evaluation pass (Python `evaluate(forced)`): the arena restarts from the
@@ -546,9 +642,9 @@ impl Struct {
         ins: &[&[u64]],
         st: &[u64],
         forced: &[Option<u64>],
-        child_orig: &[Option<Box<State>>],
-        moore_out: &mut Vec<Option<Vec<u64>>>,
-        subst: &mut Vec<Option<State>>,
+        child_orig: &[Option<Rc<State>>],
+        moore_out: &mut Vec<Option<Rc<Vec<u64>>>>,
+        subst: &mut Vec<Option<Rc<State>>>,
     ) -> R<()> {
         b.arena.fill(0);
         self.deposit(b, ins)?;
@@ -559,7 +655,7 @@ impl Struct {
                 continue;
             }
             let sk = pl.cell.seq_kind.as_ref().expect("a seq plan carries its rule");
-            let trace = std::env::var_os("ARCHSIM_TRACE").is_some();
+            let trace = trace_on();
             for i in 0..pl.n {
                 let slot = l.seq_base[k] + i;
                 let val = forced[slot].unwrap_or(st[slot]);
@@ -590,7 +686,7 @@ impl Struct {
                 let cs = l.child_base[k] + i;
                 if moore_out[cs].is_none() {
                     let (ca, _next_discarded) =
-                        self.child_period(pl, i, None, child_orig[cs].as_deref())?;
+                        self.child_period(pl, i, cs, None, child_orig[cs].as_ref())?;
                     moore_out[cs] = Some(ca);
                 }
                 let ca = moore_out[cs].as_ref().expect("just filled");
@@ -610,7 +706,7 @@ impl Struct {
                 } else if pl.submaps.is_some() && pl.cell.sub.is_some() {
                     let cs = l.child_base[k] + i;
                     let (ca, cnext) =
-                        self.child_period(pl, i, Some(&b.arena), child_orig[cs].as_deref())?;
+                        self.child_period(pl, i, cs, Some(&b.arena), child_orig[cs].as_ref())?;
                     let sm = pl.submaps.as_ref().unwrap();
                     self.take_child(sm, &ca, &mut b.arena, pl, i);
                     subst[cs] = Some(cnext);
@@ -641,13 +737,13 @@ fn settle_half_impl(
     forced: &mut [Option<u64>],
     cprev: &mut [Option<i8>],
     dprev: &mut [Option<Vec<u64>>],
-    child_orig: &[Option<Box<State>>],
-    moore_out: &mut Vec<Option<Vec<u64>>>,
-    subst: &mut Vec<Option<State>>,
+    child_orig: &[Option<Rc<State>>],
+    moore_out: &mut Vec<Option<Rc<Vec<u64>>>>,
+    subst: &mut Vec<Option<Rc<State>>>,
     metas: &[SeqMeta],
 ) -> R<()> {
     let mut loaded = vec![false; st.len()];
-    let trace = std::env::var_os("ARCHSIM_TRACE").is_some();
+    let trace = trace_on();
     for _ in 0..8 {
         s.evaluate(b, l, ins, st, forced, child_orig, moore_out, subst)?;
         let mut changed = false;
@@ -743,9 +839,9 @@ impl Struct {
         forced: &mut [Option<u64>],
         cprev: &mut [Option<i8>],
         dprev: &mut [Option<Vec<u64>>],
-        child_orig: &[Option<Box<State>>],
-        moore_out: &mut Vec<Option<Vec<u64>>>,
-        subst: &mut Vec<Option<State>>,
+        child_orig: &[Option<Rc<State>>],
+        moore_out: &mut Vec<Option<Rc<Vec<u64>>>>,
+        subst: &mut Vec<Option<Rc<State>>>,
         metas: &[SeqMeta],
     ) -> R<()> {
         settle_half_impl(
@@ -761,11 +857,11 @@ impl Struct {
     /// output to 0 within the period; registers on the complement of CLK load once at the
     /// rising edge, between the two settling halves.
     pub fn step(&self, ins: &[&[u64]], state: Option<&State>) -> R<StepOut> {
-        let l = layout(self);
-        let mut b = self.bufs();
+        let l = self.lay();
+        let mut b = self.rt.spare.borrow_mut().take().unwrap_or_else(|| self.bufs());
         b.arena.fill(0);
         self.deposit(&mut b, ins)?;
-        let metas = seq_metas(self);
+        let metas = self.metas();
         let n = l.n_seq;
         let mut st: Vec<u64> = state
             .map(|s| s.regs.clone())
@@ -804,20 +900,20 @@ impl Struct {
             .unwrap_or_else(|| vec![None; n]);
         // The children's incoming states: every child call inside one period reads THESE (as
         // Python's repeated `state.get(key, {})` does); results collect separately.
-        let mut child_orig: Vec<Option<Box<State>>> = vec![None; l.n_subs];
+        let mut child_orig: Vec<Option<Rc<State>>> = vec![None; l.n_subs];
         if let Some(s) = state {
             for idx in 0..l.n_subs.min(s.subs.len()) {
                 child_orig[idx] = s.subs[idx].clone();
             }
         }
         let mut forced = vec![None; n];
-        let mut subst: Vec<Option<State>> = vec![None; l.n_subs];
-        let mut moore_out: Vec<Option<Vec<u64>>> = vec![None; l.n_subs];
+        let mut subst: Vec<Option<Rc<State>>> = vec![None; l.n_subs];
+        let mut moore_out: Vec<Option<Rc<Vec<u64>>>> = vec![None; l.n_subs];
 
         // first half: CLK low, after the falling edge
         self.settle_half(
-            &mut b, &l, ins, &mut st, &mut forced, &mut cprev, &mut dprev,
-            &child_orig, &mut moore_out, &mut subst, &metas,
+            &mut b, l, ins, &mut st, &mut forced, &mut cprev, &mut dprev,
+            &child_orig, &mut moore_out, &mut subst, metas,
         )?;
         // the rising edge: registers on the complement of CLK load (their clock net fell
         // mid-period, into the second half)
@@ -845,8 +941,8 @@ impl Struct {
             }
             // second half: CLK high
             self.settle_half(
-                &mut b, &l, ins, &mut st, &mut forced, &mut cprev, &mut dprev,
-                &child_orig, &mut moore_out, &mut subst, &metas,
+                &mut b, l, ins, &mut st, &mut forced, &mut cprev, &mut dprev,
+                &child_orig, &mut moore_out, &mut subst, metas,
             )?;
         }
 
@@ -893,17 +989,19 @@ impl Struct {
                 for i in 0..pl.n {
                     let cs = l.child_base[k] + i;
                     let (_out, cnext) =
-                        self.child_period(pl, i, Some(&b.arena), child_orig[cs].as_deref())?;
-                    nsubs[cs] = Some(Box::new(cnext));
+                        self.child_period(pl, i, cs, Some(&b.arena), child_orig[cs].as_ref())?;
+                    nsubs[cs] = Some(cnext);
                 }
             } else if pl.substep {
                 for i in 0..pl.n {
                     let cs = l.child_base[k] + i;
-                    nsubs[cs] = subst[cs].take().map(Box::new); // the last capture wins
+                    nsubs[cs] = subst[cs].take(); // the last capture wins
                 }
             }
         }
-        Ok(StepOut { arena: b.arena.clone(), next: State { regs: nr, cprev: ncp, dprev: ndp, subs: nsubs } })
+        let arena = b.arena.clone();
+        *self.rt.spare.borrow_mut() = Some(b); // reused by the next step of this cell
+        Ok(StepOut { arena, next: State { regs: nr, cprev: ncp, dprev: ndp, subs: nsubs } })
     }
 
     // ---- whole runs and rows -------------------------------------------------------------------
