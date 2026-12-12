@@ -29,10 +29,16 @@
 //! scratch buffers are allocated once per `Struct` and reused across periods; the hot path does
 //! no allocation except the returned rows. Semantics stay Python's: instance-list evaluation
 //! order, the ≤8-pass settle loop, the power-up rule, and the two-phase Moore handling above.
-//! Generated straight-line code for the hottest cells (the layer Swift's `ArchStructCodegen`
-//! and Julia's `FastGen` add on top, about 4x further, swift_sim.md §4) is deliberate future
-//! work, not part of this first port.
+//! Generated code (`codegen.rs`, as Swift's `ArchStructCodegen`): the cells of the netlists in
+//! `archsim_gen.txt` (and every body they use) have their evaluation pass and settle checks
+//! written out as straight-line Rust in `generated.rs`, used when the fingerprint of the
+//! compiled tables matches (`ARCH_NOGEN=1`: interpret). Regenerate after a netlist or reader
+//! change: `cargo run --release --bin archsim_gen [YML ...]`, then `cargo build --release`.
+//! 2026-12-11, g23, ms per period: CMPLX_FLTR3E 0.0351 -> 0.0169, CMPLX_RSNTR1 0.0425 -> 0.0206,
+//! LDI_RSNTR4 0.0506 -> 0.0209.
 
+pub mod codegen;
+mod generated;
 pub mod models;
 pub mod reader;
 pub mod sim;

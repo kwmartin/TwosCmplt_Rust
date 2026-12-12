@@ -928,6 +928,12 @@ fn build_one(
 /// scratch (chunk i occupies `base + i*stride`), the connections per cell pin in table order,
 /// the sequential / Moore / sub-cell roles, and the per-chunk first-ref net of the clock pin
 /// (`None` = the cell has no clock pin at all, `CONST_NET` = driven by a constant).
+impl InstPlan {
+    pub(crate) fn seq_kind_ref(&self) -> &SKind {
+        self.cell.seq_kind.as_ref().expect("a seq plan carries its rule")
+    }
+}
+
 pub(crate) struct InstPlan {
     pub name: String,
     pub cell: Rc<CellDef>,

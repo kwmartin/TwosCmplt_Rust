@@ -1,0 +1,4 @@
+# YAML files whose cells get generated code (src/archsim/generated.rs); archsim_gen YML adds one, then rebuild
+/home/martin/IC_Design/Testbenches/NgSpice/SimLib/dsp/cmplx/ldi_rsntr4.yml
+/home/martin/IC_Design/Testbenches/NgSpice/SimLib/dsp/cmplx/cmplx_fltr3e.yml
+/home/martin/IC_Design/Testbenches/NgSpice/SimLib/dsp/cmplx/cmplx_rsntr1.yml

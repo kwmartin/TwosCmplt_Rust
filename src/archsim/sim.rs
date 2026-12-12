@@ -62,6 +62,98 @@ pub(crate) struct Runtime {
     in_words: OnceCell<(Vec<(usize, usize)>, usize)>,
     /// the flat buffer this cell feeds its sub-cells' inputs through (no allocation per call)
     feed: RefCell<Vec<u64>>,
+    /// this cell's generated evaluate (src/archsim/generated.rs), when its fingerprint matches
+    gen_f: OnceCell<Option<GenSet>>,
+}
+
+/// A generated evaluate (codegen.rs): the arena and the interpreter's context.
+pub(crate) type GenFn = fn(&mut [u64], &mut GenCtx) -> R<()>;
+/// Generated settle checks: one pass of the register checks (true when anything changed), and
+/// the end-of-half record of clock and input values.
+pub(crate) type ChkFn = fn(&[u64], &mut SetCtx) -> bool;
+pub(crate) type RemFn = fn(&[u64], &mut SetCtx);
+/// One generated cell: (eval, settle checks, end-of-half record).
+pub(crate) type GenSet = (GenFn, ChkFn, RemFn);
+
+/// What generated settle code changes: register values, forced values, the clock and input
+/// record, and the loaded flags of this half.
+pub(crate) struct SetCtx<'a> {
+    s: &'a Struct,
+    pub(crate) st: &'a mut [u64],
+    pub(crate) forced: &'a mut [Option<u64>],
+    pub(crate) cprev: &'a mut [Option<i8>],
+    dprev: &'a mut [Option<Vec<u64>>],
+    pub(crate) loaded: &'a mut [bool],
+}
+
+impl SetCtx<'_> {
+    /// a derived-clock register loads (its input from the remembered previous period)
+    pub(crate) fn load(&mut self, k: usize, slot: usize) {
+        let sk = self.s.plans[k].seq_kind_ref();
+        let empty: &[u64] = &[];
+        let dp = self.dprev[slot].as_ref().map_or(empty, |v| v.as_slice());
+        self.st[slot] = sk.next(dp, self.st[slot]);
+    }
+    /// remember a register's input pins (gather_ins), reusing the slot's buffer
+    pub(crate) fn dprev_put(&mut self, slot: usize, stride: usize, vals: &[(usize, u64)]) {
+        match &mut self.dprev[slot] {
+            Some(d) if d.len() == stride => d.fill(0),
+            d => *d = Some(vec![0; stride]),
+        }
+        let d = self.dprev[slot].as_mut().expect("just set");
+        for &(pd, v) in vals {
+            d[pd] = v;
+        }
+    }
+}
+
+/// What a generated evaluate needs from the interpreter: the registers' values, and the Moore
+/// children and sub-cell bodies, which stay interpreted (their steps and their result cache).
+pub(crate) struct GenCtx<'a> {
+    s: &'a Struct,
+    l: &'a Layout,
+    st: &'a [u64],
+    forced: &'a [Option<u64>],
+    child_orig: &'a [Option<Rc<State>>],
+    moore_out: &'a mut Vec<Option<Rc<Vec<u64>>>>,
+    subst: &'a mut Vec<Option<Rc<State>>>,
+}
+
+impl GenCtx<'_> {
+    /// a register slot's value: the forced one (an active clear or load) or the stored one
+    #[inline(always)]
+    pub(crate) fn q(&self, slot: usize) -> u64 {
+        self.forced[slot].unwrap_or(self.st[slot])
+    }
+    /// a Moore child's outputs from its state (evaluate's step 2)
+    pub(crate) fn moore(&mut self, v: &mut [u64], k: usize, i: usize) -> R<()> {
+        let s = self.s;
+        let pl = &s.plans[k];
+        let sm = pl.submaps.as_ref().expect("a Moore child resolves its wiring");
+        let cs = self.l.child_base[k] + i;
+        if self.moore_out[cs].is_none() {
+            let (ca, _next_discarded) = s.child_period(pl, i, cs, None, self.child_orig[cs].as_ref())?;
+            self.moore_out[cs] = Some(ca);
+        }
+        let ca = self.moore_out[cs].clone().expect("just filled");
+        s.take_child(sm, &ca, v, pl, i);
+        Ok(())
+    }
+    /// a sub-cell body stepped from its inputs and state (evaluate's step 3)
+    pub(crate) fn sub(&mut self, v: &mut [u64], k: usize, i: usize) -> R<()> {
+        let s = self.s;
+        let pl = &s.plans[k];
+        let cs = self.l.child_base[k] + i;
+        let (ca, cnext) = s.child_period(pl, i, cs, Some(&*v), self.child_orig[cs].as_ref())?;
+        s.take_child(pl.submaps.as_ref().unwrap(), &ca, v, pl, i);
+        self.subst[cs] = Some(cnext);
+        Ok(())
+    }
+}
+
+fn gen_on() -> bool {
+    static G: OnceLock<bool> = OnceLock::new();
+    *G.get_or_init(|| std::env::var_os("ARCH_NOGEN").is_none())
 }
 
 /// Work counters over all cells and levels (printed by archsim_run with ARCHSIM_STATS=1, the
@@ -246,18 +338,18 @@ pub struct State {
 /// Where each plan's state lives inside a `State` (computed from the plan list; the plan order
 /// fixes the slot numbering, as Python's dict keys `(instance, i)` do implicitly).
 pub(crate) struct Layout {
-    seq_base: Vec<usize>,   // per plan: first register slot, usize::MAX when not sequential
-    child_base: Vec<usize>, // per plan: first child-state slot when the plan owns one
+    pub(crate) seq_base: Vec<usize>,   // per plan: first register slot, usize::MAX when not sequential
+    pub(crate) child_base: Vec<usize>, // per plan: first child-state slot when the plan owns one
                             // (a Moore child or a plain sub-step body), usize::MAX otherwise
     n_seq: usize,
     n_subs: usize,
 }
 
 impl Struct {
-    fn lay(&self) -> &Layout {
+    pub(crate) fn lay(&self) -> &Layout {
         self.rt.lay.get_or_init(|| layout(self))
     }
-    fn metas(&self) -> &[SeqMeta] {
+    pub(crate) fn metas(&self) -> &[SeqMeta] {
         self.rt.metas.get_or_init(|| seq_metas(self))
     }
 }
@@ -310,6 +402,26 @@ impl Struct {
     /// (evaluation passes, sub-cell calls, of which answered from the cache) since start.
     pub fn stats() -> (u64, u64, u64) {
         (N_EVAL.load(Relaxed), N_SUB.load(Relaxed), N_HIT.load(Relaxed))
+    }
+
+    /// this cell's generated evaluate, when generated.rs has one with a matching fingerprint
+    pub(crate) fn gen_fn(&self) -> Option<GenSet> {
+        *self.rt.gen_f.get_or_init(|| {
+            if !gen_on() {
+                return None;
+            }
+            let cand: Vec<GenSet> = super::generated::TABLE.iter().filter(|e| e.0 == self.name).map(|e| e.2).collect();
+            if cand.is_empty() {
+                return None;
+            }
+            let fp = super::codegen::fingerprint(self);
+            let hit = super::generated::TABLE.iter().find(|e| e.0 == self.name && e.1 == fp).map(|e| e.2);
+            if hit.is_none() && self.use_models {
+                // (gate-level runs, use_models false, are never generated: no warning for them)
+                eprintln!("archsim: {}: generated code is stale (fingerprint differs), interpreting; regenerate with archsim_gen", self.name);
+            }
+            hit
+        })
     }
 
     fn in_bits(&self) -> &[(usize, usize)] {
@@ -422,7 +534,7 @@ impl Struct {
     /// Take a body's results back onto this arena (Python `_join` plus `put`'s output loop):
     /// a direct take copies one body net bit for bit; a joined place puts each member of a
     /// comma pin at its shift.
-    fn take_child(
+    pub(crate) fn take_child(
         &self,
         sm: &SubMaps,
         ca: &[u64],
@@ -469,10 +581,11 @@ impl Struct {
 
 /// Per-sequential-plan rules resolved for one `step` call (the CLEAR/ALOAD/CLOCK pin names of
 /// the plan's model become pin-table indices here).
-struct SeqMeta {
-    clr: Option<PIdx>,
-    al: Option<(PIdx, PIdx)>, // (async-load pin, value pin)
-    clkpd: Option<PIdx>,
+#[derive(Debug)]
+pub(crate) struct SeqMeta {
+    pub(crate) clr: Option<PIdx>,
+    pub(crate) al: Option<(PIdx, PIdx)>, // (async-load pin, value pin)
+    pub(crate) clkpd: Option<PIdx>,
 }
 
 fn seq_metas(s: &Struct) -> Vec<SeqMeta> {
@@ -622,7 +735,7 @@ impl Struct {
     /// `_split` binding) or nowhere at all (`None`, Python's `sub.step({}, ...)` Moore call);
     /// its state comes from the incoming child slot (None = the empty dict, so the body's own
     /// power-up rule fires). Returns the body's arena and its next state.
-    fn child_period(
+    pub(crate) fn child_period(
         &self,
         pl: &InstPlan,
         i: usize,
@@ -723,6 +836,10 @@ impl Struct {
         N_EVAL.fetch_add(1, Relaxed);
         let _ = ins; // deposited once per period, in step
         b.arena.copy_from_slice(&b.inimg);
+        if let Some((f, _, _)) = self.gen_fn() {
+            let mut cx = GenCtx { s: self, l, st, forced, child_orig, moore_out, subst };
+            return f(&mut b.arena, &mut cx);
+        }
         // 1. the sequential cells: outputs from the stored value, an active clear/load overlaying
         for k in 0..self.plans.len() {
             let pl = &self.plans[k];
@@ -819,6 +936,18 @@ fn settle_half_impl(
 ) -> R<()> {
     let mut loaded = vec![false; st.len()];
     let trace = trace_on();
+    if let (Some((_, chk, rem)), false) = (s.gen_fn(), trace) {
+        for _ in 0..8 {
+            s.evaluate(b, l, ins, st, forced, child_orig, moore_out, subst)?;
+            let mut x = SetCtx { s, st: &mut *st, forced: &mut *forced, cprev: &mut *cprev, dprev: &mut *dprev, loaded: &mut loaded };
+            if !chk(&b.arena, &mut x) {
+                break;
+            }
+        }
+        let mut x = SetCtx { s, st, forced, cprev, dprev, loaded: &mut loaded };
+        rem(&b.arena, &mut x);
+        return Ok(());
+    }
     for _ in 0..8 {
         s.evaluate(b, l, ins, st, forced, child_orig, moore_out, subst)?;
         let mut changed = false;
