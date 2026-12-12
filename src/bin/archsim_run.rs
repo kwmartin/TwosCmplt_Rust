@@ -113,5 +113,16 @@ fn run(req_path: &str, out_path: &str) -> Result<(), String> {
             .map_err(|e| io_err("writing the response", e))?;
     }
     f.flush().map_err(|e| io_err("flushing the response", e))?;
+    if std::env::var_os("ARCHSIM_STATS").is_some() {
+        // the same line as Swift's ArchSim with ARCHSIM_STATS=1
+        let (ne, ns, nh) = Struct::stats();
+        eprintln!(
+            "evaluations per period {:.1} (all levels), sub-cell steps {} of which {} from the result cache ({:.1} %)",
+            ne as f64 / seq.len().max(1) as f64,
+            ns,
+            nh,
+            100.0 * nh as f64 / ns.max(1) as f64
+        );
+    }
     Ok(())
 }

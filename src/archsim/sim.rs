@@ -19,6 +19,7 @@ use crate::archsim::{get_bit, set_bit, CONST_NET, R};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -55,6 +56,43 @@ pub(crate) struct Runtime {
     spare: RefCell<Option<Bufs>>,
     cache: RefCell<Vec<[SubSlot; 4]>>,
     tick: Cell<u64>,
+    /// per input (in `inputs` order): (arena bit offset, width) — no name lookups per deposit
+    in_bits: OnceCell<Vec<(usize, usize)>>,
+    /// per input: (first word, words) in a flat input buffer, and the total words
+    in_words: OnceCell<(Vec<(usize, usize)>, usize)>,
+    /// the flat buffer this cell feeds its sub-cells' inputs through (no allocation per call)
+    feed: RefCell<Vec<u64>>,
+}
+
+/// Work counters over all cells and levels (printed by archsim_run with ARCHSIM_STATS=1, the
+/// line Swift's ArchSim prints): evaluation passes, sub-cell calls, sub-cell calls answered
+/// from the result cache.
+static N_EVAL: AtomicU64 = AtomicU64::new(0);
+static N_SUB: AtomicU64 = AtomicU64::new(0);
+static N_HIT: AtomicU64 = AtomicU64::new(0);
+
+/// The `len` bits (1..=64) of `a` from bit `pos`, whole words at a time.
+#[inline]
+fn extract(a: &[u64], pos: usize, len: usize) -> u64 {
+    let (w, sh) = (pos >> 6, pos & 63);
+    let mut x = a[w] >> sh;
+    if sh + len > 64 {
+        x |= a[w + 1] << (64 - sh);
+    }
+    if len >= 64 { x } else { x & ((1u64 << len) - 1) }
+}
+
+/// Write the low `len` bits (1..=64) of `bits` at bit `pos` of `a`, whole words at a time.
+#[inline]
+fn put_bits(a: &mut [u64], pos: usize, len: usize, bits: u64) {
+    let (w, sh) = (pos >> 6, pos & 63);
+    let m = if len >= 64 { !0u64 } else { (1u64 << len) - 1 };
+    let b = bits & m;
+    a[w] = (a[w] & !(m << sh)) | (b << sh);
+    if sh + len > 64 {
+        let hi = 64 - sh;
+        a[w + 1] = (a[w + 1] & !(m >> hi)) | (b >> hi);
+    }
 }
 
 /// One remembered call of a sub-cell (one child-state slot of the parent): a sub-cell's period
@@ -66,7 +104,7 @@ pub(crate) struct Runtime {
 struct SubSlot {
     valid: bool,
     used: u64,
-    ins: Vec<Vec<u64>>,
+    ins: Vec<u64>,
     state: Option<Rc<State>>,
     arena: Option<Rc<Vec<u64>>>,
     next: Option<Rc<State>>,
@@ -253,13 +291,47 @@ fn layout(s: &Struct) -> Layout {
 struct Bufs {
     arena: Vec<u64>,
     pinvals: Vec<u64>,
+    /// this period's inputs alone (deposited once per period; every evaluation pass starts
+    /// from a copy of it)
+    inimg: Vec<u64>,
 }
 
-use super::reader::{Dir, RR, SubMaps};
+use super::reader::{Dir, Runs, SubMaps};
 
 impl Struct {
     fn bufs(&self) -> Bufs {
-        Bufs { arena: vec![0; self.arena_words], pinvals: vec![0; self.pinvals_len] }
+        Bufs {
+            arena: vec![0; self.arena_words],
+            pinvals: vec![0; self.pinvals_len],
+            inimg: vec![0; self.arena_words],
+        }
+    }
+
+    /// (evaluation passes, sub-cell calls, of which answered from the cache) since start.
+    pub fn stats() -> (u64, u64, u64) {
+        (N_EVAL.load(Relaxed), N_SUB.load(Relaxed), N_HIT.load(Relaxed))
+    }
+
+    fn in_bits(&self) -> &[(usize, usize)] {
+        self.rt.in_bits.get_or_init(|| {
+            self.inputs
+                .iter()
+                .map(|nm| (self.offs[self.net_id[nm] as usize] as usize, self.widths[nm] as usize))
+                .collect()
+        })
+    }
+
+    fn in_words(&self) -> &(Vec<(usize, usize)>, usize) {
+        self.rt.in_words.get_or_init(|| {
+            let mut v = Vec::with_capacity(self.inputs.len());
+            let mut t = 0;
+            for nm in self.inputs.iter() {
+                let n = (self.widths[nm] as usize + 63) / 64;
+                v.push((t, n));
+                t += n;
+            }
+            (v, t)
+        })
     }
 
     /// Deposit one period's inputs, masked to each net's width (Python `v = {k: inp[k] & mask}`).
@@ -272,36 +344,28 @@ impl Struct {
                 self.inputs.len()
             ));
         }
-        for (pos, nm) in self.inputs.iter().enumerate() {
-            let id = self.net_id[nm];
-            let off = self.offs[id as usize];
-            let w = self.widths[nm] as usize;
+        // into the input image, 64 bits at a time, then the arena starts from it
+        b.inimg.fill(0);
+        for (pos, &(off, w)) in self.in_bits().iter().enumerate() {
             let vals = ins[pos];
-            for k in 0..w {
-                let vb = if (k >> 6) < vals.len() {
-                    (vals[k >> 6] >> (k & 63)) & 1
-                } else {
-                    0
-                };
-                set_bit(&mut b.arena, (off + k as u32) as usize, vb);
+            let mut k = 0;
+            while k < w {
+                let word = vals.get(k >> 6).copied().unwrap_or(0);
+                put_bits(&mut b.inimg, off + k, (w - k).min(64), word);
+                k += 64;
             }
         }
+        b.arena.copy_from_slice(&b.inimg);
         Ok(())
     }
 
     /// A pin value assembled from its bit references (Python `get`). Only ever called for pins
     /// at most 64 bits wide — enforced at load time for every modelled or sequential cell.
     #[inline]
-    fn gather(pa: &[u64], refs: &[RR]) -> u64 {
-        let mut v = 0u64;
-        for (pos, rr) in refs.iter().enumerate() {
-            debug_assert!(pos < 64, "a gathered pin must be at most 64 bits wide");
-            let bit = if rr.net == CONST_NET {
-                rr.val & 1
-            } else {
-                get_bit(pa, rr.abs as usize)
-            };
-            v |= (bit & 1) << pos;
+    fn gather(pa: &[u64], rs: &Runs) -> u64 {
+        let mut v = rs.ones_mask;
+        for r in rs.r.iter() {
+            v |= extract(pa, r.src as usize, r.len as usize) << r.dst;
         }
         v
     }
@@ -309,9 +373,9 @@ impl Struct {
     /// An output value deposited onto its net bits (Python `put`): bit j lands on the j-th
     /// reference of the connection.
     #[inline]
-    fn put_pin(arena: &mut [u64], refs: &[RR], val: u64) {
-        for (j, rr) in refs.iter().enumerate() {
-            set_bit(arena, rr.abs as usize, (val >> j) & 1);
+    fn put_pin(arena: &mut [u64], rs: &Runs, val: u64) {
+        for r in rs.w.iter() {
+            put_bits(arena, r.src as usize, r.len as usize, if r.dst < 64 { val >> r.dst } else { 0 });
         }
     }
 
@@ -347,7 +411,7 @@ impl Struct {
                     }
                 }
                 Feed::Bit { pd, shift } => {
-                    let v = Self::gather(pa, &pl.conns[*pd as usize].chunks[i]);
+                    let v = Self::gather(pa, &pl.conns[*pd as usize].runs[i]);
                     set_bit(ca, coff as usize, (v >> *shift) & 1);
                 }
                 Feed::Zero => {}
@@ -374,11 +438,12 @@ impl Struct {
             let refs = &pl.conns[pd].chunks[i];
             match t {
                 Take::Direct { off, w } => {
-                    for (j, rr) in refs.iter().enumerate() {
-                        if (j as u32) >= *w {
-                            break;
+                    for r in pl.conns[pd].runs[i].w.iter() {
+                        if r.dst >= *w {
+                            continue;
                         }
-                        set_bit(pa, rr.abs as usize, get_bit(ca, (*off + j as u32) as usize));
+                        let len = r.len.min(*w - r.dst) as usize;
+                        put_bits(pa, r.src as usize, len, extract(ca, (*off + r.dst) as usize, len));
                     }
                 }
                 Take::Joined { parts } => {
@@ -471,7 +536,7 @@ impl Struct {
         let stride = pl.stride as usize;
         for pd in 0..pl.cell.pins.len() {
             if pl.cell.pins[pd].dir == Dir::In {
-                let v = Self::gather(&b.arena, &pl.conns[pd].chunks[i]);
+                let v = Self::gather(&b.arena, &pl.conns[pd].runs[i]);
                 b.pinvals[base + pd] = v;
             } else {
                 b.pinvals[base + pd] = 0;
@@ -486,7 +551,7 @@ impl Struct {
         for pd in 0..pl.cell.pins.len() {
             if pl.cell.pins[pd].dir == Dir::Out {
                 let v = b.pinvals[base + pd];
-                Self::put_pin(&mut b.arena, &pl.conns[pd].chunks[i], v);
+                Self::put_pin(&mut b.arena, &pl.conns[pd].runs[i], v);
             }
         }
         Ok(())
@@ -498,7 +563,7 @@ impl Struct {
         let mut v = vec![0u64; pl.stride as usize];
         for pd in 0..pl.cell.pins.len() {
             if pl.cell.pins[pd].dir == Dir::In {
-                v[pd] = Self::gather(&b.arena, &pl.conns[pd].chunks[i]);
+                v[pd] = Self::gather(&b.arena, &pl.conns[pd].runs[i]);
             }
         }
         v
@@ -519,39 +584,38 @@ impl Struct {
     /// arena (the `_split(p, sub)` binding, width-safe: a table bus reaches 384 bits). An input
     /// fed from a pin takes the pin's bits; a comma-pin member takes its single bit; an
     /// unwired input stays zero, as a missing kwarg does in Python.
-    fn feed_to_limbs(&self, sm: &super::reader::SubMaps, child: &Struct, pa: &[u64], pl: &InstPlan, i: usize) -> Vec<Vec<u64>> {
-        sm.feeds
-            .iter()
-            .enumerate()
-            .map(|(k, f)| {
-                let nm = &child.inputs[k];
-                let w = child.widths[nm] as usize;
-                let mut vals = vec![0u64; (w + 63) / 64];
-                let put = |vals: &mut Vec<u64>, pos: usize, bit: u64| {
-                    if pos < w {
-                        vals[pos >> 6] |= (bit & 1) << (pos & 63);
+    fn feed_into(&self, sm: &super::reader::SubMaps, child: &Struct, pa: &[u64], pl: &InstPlan, i: usize, buf: &mut [u64]) {
+        let (lay, _) = child.in_words();
+        for (k, f) in sm.feeds.iter().enumerate() {
+            let w = child.widths[&child.inputs[k]] as usize;
+            let base = lay[k].0 * 64;
+            match f {
+                Feed::Direct(pd) => {
+                    let rs = &pl.conns[*pd as usize].runs[i];
+                    for r in rs.r.iter() {
+                        let d = r.dst as usize;
+                        if d >= w {
+                            continue;
+                        }
+                        let len = (r.len as usize).min(w - d);
+                        put_bits(buf, base + d, len, extract(pa, r.src as usize, len));
                     }
-                };
-                match f {
-                    Feed::Direct(pd) => {
-                        for (pos, rr) in pl.conns[*pd as usize].chunks[i].iter().enumerate() {
-                            let bit = if rr.net == CONST_NET {
-                                rr.val & 1
-                            } else {
-                                get_bit(pa, rr.abs as usize)
-                            };
-                            put(&mut vals, pos, bit);
+                    for &p in rs.ones.iter() {
+                        let p = p as usize;
+                        if p < w {
+                            buf[(base + p) >> 6] |= 1u64 << ((base + p) & 63);
                         }
                     }
-                    Feed::Bit { pd, shift } => {
-                        let v = Self::gather(pa, &pl.conns[*pd as usize].chunks[i]);
-                        put(&mut vals, 0, (v >> *shift) & 1);
-                    }
-                    Feed::Zero => {}
                 }
-                vals
-            })
-            .collect()
+                Feed::Bit { pd, shift } => {
+                    let v = Self::gather(pa, &pl.conns[*pd as usize].runs[i]);
+                    if w > 0 && (v >> *shift) & 1 != 0 {
+                        buf[base >> 6] |= 1;
+                    }
+                }
+                Feed::Zero => {}
+            }
+        }
     }
 
     /// One period of a structural body: its inputs come from the parent arena (`src`, as the
@@ -575,10 +639,19 @@ impl Struct {
             .submaps
             .as_ref()
             .expect("a body-backed plan resolves its wiring at load time");
-        let ins: Vec<Vec<u64>> = match src {
-            Some(pa) => self.feed_to_limbs(sm, child, pa, pl, i),
-            None => vec![Vec::new(); child.inputs.len()],
-        };
+        // the sub-cell's inputs, fed into this cell's flat buffer (no allocation); unfed: zeros
+        let (lay, nw) = child.in_words();
+        let mut fb = self.rt.feed.borrow_mut();
+        if fb.len() < *nw {
+            fb.resize(*nw, 0);
+        }
+        let ins = &mut fb[..*nw];
+        ins.fill(0);
+        if let Some(pa) = src {
+            self.feed_into(sm, child, pa, pl, i, ins);
+        }
+        let ins: &[u64] = ins;
+        N_SUB.fetch_add(1, Relaxed);
         let use_cache = cache_on();
         let tick = self.rt.tick.get() + 1;
         self.rt.tick.set(tick);
@@ -595,11 +668,12 @@ impl Struct {
                 };
                 if z.valid && same_state && z.ins == ins {
                     z.used = tick;
+                    N_HIT.fetch_add(1, Relaxed);
                     return Ok((z.arena.clone().unwrap(), z.next.clone().unwrap()));
                 }
             }
         }
-        let refs: Vec<&[u64]> = ins.iter().map(Vec::as_slice).collect();
+        let refs: Vec<&[u64]> = lay.iter().map(|&(a, n)| &ins[a..a + n]).collect();
         let o = child.step(&refs, orig.map(|r| &**r))?;
         // one object per distinct state: a next state equal to the incoming one IS that object
         let next = match orig {
@@ -616,14 +690,14 @@ impl Struct {
                     z = t;
                 }
             }
-            slots[z] = SubSlot {
-                valid: true,
-                used: tick,
-                ins,
-                state: orig.cloned(),
-                arena: Some(arena.clone()),
-                next: Some(next.clone()),
-            };
+            let sl = &mut slots[z];
+            sl.valid = true;
+            sl.used = tick;
+            sl.ins.clear();
+            sl.ins.extend_from_slice(ins); // reuses the slot's buffer
+            sl.state = orig.cloned();
+            sl.arena = Some(arena.clone());
+            sl.next = Some(next.clone());
         }
         Ok((arena, next))
     }
@@ -646,8 +720,9 @@ impl Struct {
         moore_out: &mut Vec<Option<Rc<Vec<u64>>>>,
         subst: &mut Vec<Option<Rc<State>>>,
     ) -> R<()> {
-        b.arena.fill(0);
-        self.deposit(b, ins)?;
+        N_EVAL.fetch_add(1, Relaxed);
+        let _ = ins; // deposited once per period, in step
+        b.arena.copy_from_slice(&b.inimg);
         // 1. the sequential cells: outputs from the stored value, an active clear/load overlaying
         for k in 0..self.plans.len() {
             let pl = &self.plans[k];
@@ -665,12 +740,12 @@ impl Struct {
                 let qp = sk.qp_pin();
                 if qp != NO_PIN {
                     let v = sk.q_value(val);
-                    Self::put_pin(&mut b.arena, &pl.conns[qp as usize].chunks[i], v);
+                    Self::put_pin(&mut b.arena, &pl.conns[qp as usize].runs[i], v);
                 }
                 let qn = sk.qn_pin();
                 if qn != NO_PIN {
                     if let Some(v) = sk.qn_value(val) {
-                        Self::put_pin(&mut b.arena, &pl.conns[qn as usize].chunks[i], v);
+                        Self::put_pin(&mut b.arena, &pl.conns[qn as usize].runs[i], v);
                     }
                 }
             }
@@ -762,12 +837,12 @@ fn settle_half_impl(
                         eprintln!(
                             "TRACE settle: {} slot {slot} clr pin {cp} value {} forced {:?} st {}",
                             pl.name,
-                            Struct::gather(&b.arena, &pl.conns[cp as usize].chunks[i]),
+                            Struct::gather(&b.arena, &pl.conns[cp as usize].runs[i]),
                             forced[slot],
                             st[slot]
                         );
                     }
-                    if Struct::gather(&b.arena, &pl.conns[cp as usize].chunks[i]) != 0
+                    if Struct::gather(&b.arena, &pl.conns[cp as usize].runs[i]) != 0
                         && forced[slot] != Some(0)
                     {
                         forced[slot] = Some(0);
@@ -776,9 +851,9 @@ fn settle_half_impl(
                 }
                 // an active async load holds the value pin's value
                 if let Some((ip, vp)) = meta.al {
-                    let initv = Struct::gather(&b.arena, &pl.conns[ip as usize].chunks[i]);
+                    let initv = Struct::gather(&b.arena, &pl.conns[ip as usize].runs[i]);
                     if initv != 0 {
-                        let val = Struct::gather(&b.arena, &pl.conns[vp as usize].chunks[i]);
+                        let val = Struct::gather(&b.arena, &pl.conns[vp as usize].runs[i]);
                         if forced[slot] != Some(val) {
                             forced[slot] = Some(val);
                             changed = true;
@@ -794,7 +869,7 @@ fn settle_half_impl(
                             && !s.midclk.contains(&netid)
                             && !loaded[slot]
                             && cprev[slot] == Some(1)
-                            && Struct::gather(&b.arena, &pl.conns[cp as usize].chunks[i]) == 0
+                            && Struct::gather(&b.arena, &pl.conns[cp as usize].runs[i]) == 0
                         {
                             let empty: &[u64] = &[];
                             let dp = dprev[slot].as_ref().map_or(empty, |v| v.as_slice());
@@ -819,7 +894,7 @@ fn settle_half_impl(
         if let Some(cp) = metas[k].clkpd {
             for i in 0..pl.n {
                 let slot = l.seq_base[k] + i;
-                let cv = Struct::gather(&b.arena, &pl.conns[cp as usize].chunks[i]);
+                let cv = Struct::gather(&b.arena, &pl.conns[cp as usize].runs[i]);
                 cprev[slot] = Some((cv != 0) as i8);
                 dprev[slot] = Some(s.gather_ins(b, pl, i));
             }
@@ -859,7 +934,6 @@ impl Struct {
     pub fn step(&self, ins: &[&[u64]], state: Option<&State>) -> R<StepOut> {
         let l = self.lay();
         let mut b = self.rt.spare.borrow_mut().take().unwrap_or_else(|| self.bufs());
-        b.arena.fill(0);
         self.deposit(&mut b, ins)?;
         let metas = self.metas();
         let n = l.n_seq;

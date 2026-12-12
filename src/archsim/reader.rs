@@ -56,6 +56,59 @@ const fn rr_const(v: u64) -> RR {
 #[derive(Clone, Debug)]
 pub struct PinConn {
     pub chunks: Vec<Vec<RR>>,
+    /// the same references as runs (one per chunk), for whole-word reads and writes
+    pub runs: Vec<Runs>,
+}
+
+/// A stretch of consecutive bits: arena bit `src` onward maps to pin bit `dst` onward, `len`
+/// (1..=64) long.
+#[derive(Clone, Copy, Debug)]
+pub struct Run {
+    pub src: u32,
+    pub dst: u32,
+    pub len: u32,
+}
+
+/// A chunk's bit references compiled to runs (as Swift's ArchStruct `Runs`): `r` reads (the
+/// constant bits apart: the 1s are `ones` positions, `ones_mask` for pins up to 64 bits), `w`
+/// writes (every reference, a constant one at its `abs` as the bit-by-bit code wrote it).
+#[derive(Clone, Debug, Default)]
+pub struct Runs {
+    pub r: Vec<Run>,
+    pub w: Vec<Run>,
+    pub ones: Vec<u32>,
+    pub ones_mask: u64,
+}
+
+fn push_bit(v: &mut Vec<Run>, src: u32, dst: u32) {
+    if let Some(l) = v.last_mut() {
+        if l.src + l.len == src && l.dst + l.len == dst && l.len < 64 {
+            l.len += 1;
+            return;
+        }
+    }
+    v.push(Run { src, dst, len: 1 });
+}
+
+impl Runs {
+    pub fn of(refs: &[RR]) -> Runs {
+        let mut rs = Runs::default();
+        for (j, rr) in refs.iter().enumerate() {
+            let j = j as u32;
+            push_bit(&mut rs.w, rr.abs, j);
+            if rr.net == CONST_NET {
+                if rr.val & 1 != 0 {
+                    rs.ones.push(j);
+                    if j < 64 {
+                        rs.ones_mask |= 1u64 << j;
+                    }
+                }
+            } else {
+                push_bit(&mut rs.r, rr.abs, j);
+            }
+        }
+        rs
+    }
 }
 
 /// The compiled pin table and behaviour of one cell definition (`y['cells']` entry).
@@ -1292,7 +1345,8 @@ fn connect_all(mut l: Loader) -> R<Loader> {
                         .collect()
                 })
                 .collect();
-            conns.push(PinConn { chunks: rr_chunks });
+            let runs = rr_chunks.iter().map(|c| Runs::of(c)).collect();
+            conns.push(PinConn { chunks: rr_chunks, runs });
         }
         l.conn_store.push(conns);
     }
