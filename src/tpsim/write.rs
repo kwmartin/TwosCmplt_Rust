@@ -164,3 +164,35 @@ pub fn write_summary(path: &Path, sim: &TpSim) -> std::io::Result<()> {
     }
     std::fs::write(path, s)
 }
+fn jstr(x: &str) -> String {
+    let mut s = String::from("\"");
+    for c in x.chars() {
+        match c {
+            '"' => s.push_str("\\\""),
+            '\\' => s.push_str("\\\\"),
+            c if (c as u32) < 0x20 => s.push_str(&format!("\\u{:04x}", c as u32)),
+            c => s.push(c),
+        }
+    }
+    s.push('"');
+    s
+}
+
+/// `--changes`: every net's value after power-up and each net change, in the format of
+/// CarrySave tools/tp_run.py `--net-changes` (python_loop): {per, init: {net: value},
+/// events: [[period, half, net, ps in the period], ...]}, net by name.
+pub fn write_changes(path: &Path, sim: &TpSim) -> std::io::Result<()> {
+    let names: Vec<String> = sim.r.net_names.iter().map(|n| jstr(n)).collect();
+    let mut s = format!("{{\"per\": {}, \"init\": {{", num(sim.per));
+    let init: Vec<String> = sim.ch_init.iter().enumerate().map(|(n, v)| format!("{}: {}", names[n], v)).collect();
+    s.push_str(&init.join(", "));
+    s.push_str("},\n\"events\": [");
+    let ev: Vec<String> = sim
+        .ch_ev
+        .iter()
+        .map(|&(k, h, n, t)| format!("[{}, {}, {}, {}]", k, h, names[n as usize], num(t)))
+        .collect();
+    s.push_str(&ev.join(",\n"));
+    s.push_str("]}\n");
+    std::fs::write(path, s)
+}

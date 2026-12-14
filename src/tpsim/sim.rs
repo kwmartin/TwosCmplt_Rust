@@ -295,6 +295,12 @@ pub struct TpSim {
     pub t_val: Vec<f64>,
     pub t_list: Vec<u32>,
     pub half_id: i64,
+    /// `--changes` (CarrySave tools/arch_run.py timed waveforms): record every net's value after
+    /// power-up (`ch_init`) and each net change (period, half, net, ps in the period), as
+    /// tools/tp_run.py python_loop's net_changes.
+    pub rec: bool,
+    pub ch_init: Vec<u8>,
+    pub ch_ev: Vec<(i64, u8, u32, f64)>,
     /// Per gate leaf: leakage of one half in its current input state (NaN = not known).
     pub lk_half: Vec<f64>,
     /// Fan-out: net n drives leaves fo[fo_off[n]..fo_off[n + 1]] (a leaf on two pins is listed twice).
@@ -429,6 +435,9 @@ impl TpSim {
             t_val: vec![0.0; n_nets],
             t_list: Vec::new(),
             half_id: 0,
+            rec: false,
+            ch_init: Vec::new(),
+            ch_ev: Vec::new(),
             lk_half: vec![f64::NAN; n_leaves],
             fo_off,
             fo,
@@ -1064,17 +1073,30 @@ impl TpSim {
             if i == 0 {
                 self.power_up(&p.b)?;
                 self.f3_row();
+                if self.rec {
+                    self.ch_init = self.old.clone();
+                }
                 continue;
             }
             self.period = i as i64;
             self.t0 = i as f64 * self.per;
             self.half(&p.a, &p.t, 0)?;
+            if self.rec {
+                for &n in &self.t_list {
+                    self.ch_ev.push((i as i64, 0, n, self.t_val[n as usize]));
+                }
+            }
             for j in 0..self.r.outputs.len() {
                 let n = self.r.outputs[j] as usize;
                 self.out_ta[j] = if self.in_t(n) { self.t_val[n] } else { f64::NAN };
             }
             self.end_half(p.sa);
             self.half(&p.b, &p.t, 1)?;
+            if self.rec {
+                for &n in &self.t_list {
+                    self.ch_ev.push((i as i64, 1, n, self.t_val[n as usize]));
+                }
+            }
             let mut mx = f64::NAN;
             for j in 0..self.r.outputs.len() {
                 let n = self.r.outputs[j] as usize;

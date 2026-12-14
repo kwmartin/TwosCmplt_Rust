@@ -3,7 +3,10 @@
 //! docs/procedures/timing_power.md §3.1), the peer of Julia's archsim/tp_run.jl:
 //!
 //! ```text
-//! tp_rust REQUEST.json RESULT.json [--summary SUM.yaml] [--netlist PATH]
+//! tp_rust REQUEST.json RESULT.json [--summary SUM.yaml] [--netlist PATH] [--changes CHANGES.json]
+//!
+//! `--changes CHANGES.json` writes every net's power-up value and each net change (period, half,
+//! net, ps), the format of CarrySave tools/tp_run.py `--net-changes` (tools/arch_run.py timed waveforms).
 //! ```
 //!
 //! `--summary SUM.yaml` writes the compact YAML summary (mean energies by kind and mean power,
@@ -19,17 +22,18 @@ use std::path::Path;
 use std::time::Instant;
 use twoscmplt_lib::archsim::{hex_to_limbs, Struct};
 use twoscmplt_lib::tpsim::sim::TpSim;
-use twoscmplt_lib::tpsim::write::{write_result, write_summary};
+use twoscmplt_lib::tpsim::write::{write_changes, write_result, write_summary};
 use twoscmplt_lib::tpsim::load_req;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("usage: tp_rust REQUEST.json RESULT.json [--summary SUM.yaml] [--netlist PATH]");
+        eprintln!("usage: tp_rust REQUEST.json RESULT.json [--summary SUM.yaml] [--netlist PATH] [--changes CHANGES.json]");
         std::process::exit(2);
     }
     let mut summary_path: Option<String> = None;
     let mut netlist: Option<String> = None;
+    let mut changes: Option<String> = None;
     let mut i = 3;
     while i < args.len() {
         match args[i].as_str() {
@@ -39,6 +43,14 @@ fn main() {
                     std::process::exit(2);
                 }
                 summary_path = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--changes" => {
+                if i + 1 >= args.len() {
+                    eprintln!("--changes needs a path");
+                    std::process::exit(2);
+                }
+                changes = Some(args[i + 1].clone());
                 i += 2;
             }
             "--netlist" => {
@@ -55,21 +67,25 @@ fn main() {
             }
         }
     }
-    if let Err(e) = run(&args[1], &args[2], summary_path.as_deref(), netlist.as_deref()) {
+    if let Err(e) = run(&args[1], &args[2], summary_path.as_deref(), netlist.as_deref(), changes.as_deref()) {
         eprintln!("tp_rust: {e}");
         std::process::exit(1);
     }
 }
 
-fn run(inp: &str, outp: &str, summary_path: Option<&str>, netlist: Option<&str>) -> Result<(), String> {
+fn run(inp: &str, outp: &str, summary_path: Option<&str>, netlist: Option<&str>, changes: Option<&str>) -> Result<(), String> {
     let t_all = Instant::now();
     let req = load_req(Path::new(inp))?;
     let mut sim = TpSim::new(&req)?;
+    sim.rec = changes.is_some();
     let load_secs = t_all.elapsed().as_secs_f64();
     let t1 = Instant::now();
     sim.run()?;
     let secs = t1.elapsed().as_secs_f64(); // the run loop only, as ArchTime's "seconds" times it
     write_result(Path::new(outp), &sim, secs).map_err(|e| format!("writing {outp}: {e}"))?;
+    if let Some(cp) = changes {
+        write_changes(Path::new(cp), &sim).map_err(|e| format!("writing {cp}: {e}"))?;
+    }
     if let Some(sp) = summary_path {
         write_summary(Path::new(sp), &sim).map_err(|e| format!("writing {sp}: {e}"))?;
     }
