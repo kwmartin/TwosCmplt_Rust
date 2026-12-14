@@ -201,6 +201,20 @@ fn gen_model(mk: &MKind, pre: &mut Vec<String>) -> Result<Vec<(PIdx, String)>, S
             put(*sum, "s1".into());
             put(*cry, format!("((av & bv) | (av & cv) | (bv & cv)) << 1 | {cin}u64"));
         }
+        MKind::Inc { a, ci, s, co, pn, n } => {
+            let m = hx(mask(*n));
+            pre.push(format!("let av = {}; let t = av.wrapping_add({});", g(*a), g(*ci)));
+            put(*s, format!("t & {m}"));
+            put(*co, format!("t >> {n}"));
+            put(*pn, format!("if av != {m} {{ 1u64 }} else {{ 0u64 }}"));
+        }
+        MKind::Lut { ins, outs } => {
+            let ix: Vec<String> = ins.iter().enumerate().map(|(j, i)| format!("({} << {j})", g(*i))).collect();
+            pre.push(format!("let ix = {};", if ix.is_empty() { "0u64".to_string() } else { ix.join(" | ") }));
+            for (o, t) in outs {
+                put(*o, format!("({t}u64 >> ix) & 1"));
+            }
+        }
         MKind::Cla { a, b, ci, s, co, gt, pp, n } => {
             if !(*n >= 1 && *n <= 63) {
                 return Err(format!("cla width {n} outside 1..=63"));

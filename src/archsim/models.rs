@@ -13,11 +13,11 @@ use crate::archsim::R;
 pub type PIdx = u16;
 pub const NO_PIN: PIdx = u16::MAX;
 
-/// The 26 keys of Python's `MODELS` (its `SEQ` keys are all also `MODELS` keys).
+/// The 28 keys of Python's `MODELS` (its `SEQ` keys are all also `MODELS` keys).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelId {
     Xor3, Maj3, Xor2, Buf, Inv, Tilo, Tihi, Mux, Reg, Jk, Xnor2, Nand2, Nor2, Se2diff, Der, Ter,
-    Rg, Rec, Dx, Ler, Dr, Regs, CsaA3, CsaA2s1, CsaA2s1e, Cla,
+    Rg, Rec, Dx, Ler, Dr, Regs, CsaA3, CsaA2s1, CsaA2s1e, Cla, Inc, Lut,
 }
 
 impl ModelId {
@@ -32,6 +32,7 @@ impl ModelId {
             ModelId::Dx => "dx", ModelId::Ler => "ler", ModelId::Dr => "dr",
             ModelId::Regs => "regs", ModelId::CsaA3 => "csa_a3", ModelId::CsaA2s1 => "csa_a2s1",
             ModelId::CsaA2s1e => "csa_a2s1e", ModelId::Cla => "cla",
+            ModelId::Inc => "inc", ModelId::Lut => "lut",
         }
     }
     pub fn from_name(s: &str) -> Option<ModelId> {
@@ -45,6 +46,7 @@ impl ModelId {
             "dx" => ModelId::Dx, "ler" => ModelId::Ler, "dr" => ModelId::Dr,
             "regs" => ModelId::Regs, "csa_a3" => ModelId::CsaA3, "csa_a2s1" => ModelId::CsaA2s1,
             "csa_a2s1e" => ModelId::CsaA2s1e, "cla" => ModelId::Cla,
+            "inc" => ModelId::Inc, "lut" => ModelId::Lut,
             _ => return None,
         })
     }
@@ -146,6 +148,10 @@ pub enum MKind {
     /// `_cla`: t = A+B; S = (t+CI)&m, CO = (t+CI)>>n, G = t>>n, P = ((A|B)==m)
     /// `_cla`: S = (t+CI)&m, CO = (t+CI)>>n; G (gt) = t>>n, P (pp) = ((A|B)==m)
     Cla { a: PIdx, b: PIdx, ci: PIdx, s: PIdx, co: PIdx, gt: PIdx, pp: PIdx, n: u32 },
+    /// `_inc`: t = A + CI (CI or INC, 0 if neither); S = t&m, CO = t>>n, PN = (A != m)
+    Inc { a: PIdx, ci: PIdx, s: PIdx, co: PIdx, pn: PIdx, n: u32 },
+    /// `_lut`: idx = sum(p[ins[j]] << j); each out = (table >> idx) & 1 (the cell's `inputs`, `table`)
+    Lut { ins: Vec<PIdx>, outs: Vec<(PIdx, u64)> },
 }
 
 /// One combinational model pass over an instance's pin values, Python's lambda for Python's
@@ -256,6 +262,23 @@ pub fn run_model(k: &MKind, p: &mut [u64]) -> R<()> {
             put(p, *co, tt >> n);
             put(p, *gt, t >> n);
             put(p, *pp, if (av | bv) == m { 1 } else { 0 });
+        }
+        MKind::Inc { a, ci, s, co, pn, n } => {
+            let m = (1u64 << n) - 1;
+            let av = g(*a);
+            let t = av + g(*ci);
+            put(p, *s, t & m);
+            put(p, *co, t >> n);
+            put(p, *pn, if av != m { 1 } else { 0 });
+        }
+        MKind::Lut { ins, outs } => {
+            let mut ix = 0u64;
+            for (j, i) in ins.iter().enumerate() {
+                ix |= g(*i) << j;
+            }
+            for (o, t) in outs {
+                put(p, *o, (t >> ix) & 1);
+            }
         }
     }
     Ok(())

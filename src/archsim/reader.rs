@@ -865,7 +865,7 @@ fn load_root(
             }
         }
         let mkind = match model {
-            Some(m) => Some(compile_mkind(m, cname, &pins)?),
+            Some(m) => Some(compile_mkind(m, cname, &pins, def)?),
             None => None,
         };
         let seq_kind = if state {
@@ -1544,7 +1544,7 @@ fn assemble_struct(l: Loader) -> R<Rc<super::Struct>> {
 /// Compile one `MODELS` entry: every pin role the Python lambda touches is resolved here, so
 /// evaluation never looks a name up. A role Python would reach as `p['X']` (KeyError without
 /// it) is required at load time; an output the symbol does not have is simply not written.
-fn compile_mkind(m: ModelId, cname: &str, pins: &[PinDef]) -> R<MKind> {
+fn compile_mkind(m: ModelId, cname: &str, pins: &[PinDef], def: &Y) -> R<MKind> {
     let idx = |k: &str| -> PIdx {
         pins.iter().position(|p| p.key == k).map_or(NO_PIN, |i| i as PIdx)
     };
@@ -1646,6 +1646,33 @@ fn compile_mkind(m: ModelId, cname: &str, pins: &[PinDef]) -> R<MKind> {
             let n = width("A").ok_or_else(|| format!("cell {cname}: model cla: no pin A"))?;
             n_chk(n)?;
             MKind::Cla { a: need("A")?, b: need("B")?, ci: need("CI")?, s: idx("S"), co: idx("CO"), gt: idx("G"), pp: idx("P"), n }
+        }
+        ModelId::Inc => {
+            let n = width("A").ok_or_else(|| format!("cell {cname}: model inc: no pin A"))?;
+            n_chk(n)?;
+            let ci = if idx("CI") != NO_PIN { idx("CI") } else { idx("INC") };
+            MKind::Inc { a: need("A")?, ci, s: idx("S"), co: idx("CO"), pn: idx("PN"), n }
+        }
+        ModelId::Lut => {
+            // the cell entry's `inputs` (index order) and `table` (output pin -> int), lib/arch_netlist.py _lut
+            let ins = match def.get("inputs") {
+                Some(Y::Seq(v)) => v.iter().map(|x| match x {
+                    Y::S(s) => need(s),
+                    _ => Err(format!("cell {cname}: model lut: inputs: not a list of pin names")),
+                }).collect::<R<Vec<PIdx>>>()?,
+                _ => return bad("no inputs list"),
+            };
+            let outs = match def.get("table") {
+                Some(Y::Map(v)) => v.iter().map(|(k, x)| match x {
+                    Y::I(t) => Ok((need(k)?, *t as u64)),
+                    _ => Err(format!("cell {cname}: model lut: table: not an integer")),
+                }).collect::<R<Vec<(PIdx, u64)>>>()?,
+                _ => return bad("no table"),
+            };
+            if ins.len() > 5 {
+                return bad("more than 5 inputs");
+            }
+            MKind::Lut { ins, outs }
         }
     })
 }

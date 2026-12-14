@@ -148,7 +148,7 @@ pub fn model_names() -> Vec<&'static str> {
         ModelId::Tihi, ModelId::Mux, ModelId::Reg, ModelId::Jk, ModelId::Xnor2, ModelId::Nand2,
         ModelId::Nor2, ModelId::Se2diff, ModelId::Der, ModelId::Ter, ModelId::Rg, ModelId::Rec,
         ModelId::Dx, ModelId::Ler, ModelId::Dr, ModelId::Regs, ModelId::CsaA3, ModelId::CsaA2s1,
-        ModelId::CsaA2s1e, ModelId::Cla,
+        ModelId::CsaA2s1e, ModelId::Cla, ModelId::Inc, ModelId::Lut,
     ] {
         v.push(id.name());
     }
