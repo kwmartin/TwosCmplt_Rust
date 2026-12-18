@@ -45,3 +45,36 @@ $var wire 1 # c $end\n$upscope $end\n$enddefinitions $end\n#0\n$dumpvars\n0!\nb0
     assert_eq!(frame(3), vec![(0, 1)]); // a at 300, on the edge: frame 3
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn settled_halves() {
+    // --settled, PER = 100 ps (halves of 50 ps), frames of 1 period from 0
+    // a: 0 at #0; 1 at 20 and back to 0 at 30 (a glitch inside the half [0, 50): not counted); 1 at 60 (half [50, 100):
+    //    one change, frame 0); 0 at 100, exactly on a boundary (half [100, 150): one change, frame 1, counted at the end)
+    // E_X: a power-model class toggle, counted per instant: 0 at #0, 1 at 20, 0 at 30 (two changes, frame 0)
+    let vcd = "$timescale 1ps $end\n$scope module T $end\n$var wire 1 ! a $end\n$var reg 1 \" E_X $end\n$upscope $end\n\
+$enddefinitions $end\n#0\n0!\n0\"\n#20\n1!\n1\"\n#30\n0!\n0\"\n#60\n1!\n#100\n0!\n";
+    let dir = std::env::temp_dir().join(format!("vcd_count_settled_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let vp = dir.join("t.vcd");
+    std::fs::write(&vp, vcd).unwrap();
+    let out = dir.join("out");
+    let st = Command::new(env!("CARGO_BIN_EXE_vcd_count"))
+        .args([vp.to_str().unwrap(), out.to_str().unwrap(), "--per", "100", "--frame", "1", "--settled"])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let bits = read_u32(&out.join("bit.u32"));
+    let cnts = read_u32(&out.join("count.u32"));
+    let ptr: Vec<u64> = std::fs::read(out.join("frame_ptr.u64"))
+        .unwrap()
+        .chunks(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let frame = |k: usize| -> Vec<(u32, u32)> {
+        (ptr[k] as usize..ptr[k + 1] as usize).map(|i| (bits[i], cnts[i])).collect()
+    };
+    assert_eq!(frame(0), vec![(0, 1), (1, 2)]);
+    assert_eq!(frame(1), vec![(0, 1)]);
+    std::fs::remove_dir_all(&dir).ok();
+}

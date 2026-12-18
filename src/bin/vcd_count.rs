@@ -19,7 +19,12 @@
 //! instants: run_sim_ui charges a multi-bit signal that is not a bus in the capacitance table once per such instant). With --keep FILE --keep-vcd PATH it also writes a VCD of only the listed scopes and signals
 //! (one per line, e.g. TB_X.X.DUT.A: that scope or signal and everything below it), for the waveform viewer.
 //!
-//! Usage: vcd_count (VCD|-) OUT --per PS [--start PER] [--frame PER] [--keep FILE --keep-vcd PATH]
+//! --settled (2026-12-18, to compare with CarrySave's Arch Sim + Timing, which charges at most one transition per net
+//! per half period): a bit is counted once per half period [k*PER/2, (k+1)*PER/2) whose end value differs from its
+//! start value (glitches inside the half are not counted); a half is counted in the frame it lies in. Signals named
+//! E_* (the power models' class toggles, one per classified input change) keep their counts per instant.
+//!
+//! Usage: vcd_count (VCD|-) OUT --per PS [--start PER] [--frame PER] [--keep FILE --keep-vcd PATH] [--settled]
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -33,6 +38,9 @@ struct Sig {
     touched: u64,    // instant number of its last record (0 = never)
     had_val_before: bool,
     keep: bool,
+    raw: bool,       // --settled: counted per instant all the same (E_* class toggles)
+    snap_valid: bool,
+    in_since: bool,
 }
 
 fn die(msg: &str) -> ! {
@@ -87,37 +95,79 @@ struct Counter {
     out_bit: BufWriter<File>,
     out_cnt: BufWriter<File>,
     nout: u64,
+    settled: bool,
+    snap: Vec<u64>,     // --settled: each signal's value at the last half-period boundary
+    since: Vec<u32>,    // --settled: signals with a record since that boundary
 }
 
 impl Counter {
-    fn end_instant(&mut self) {
-        for &s in &self.pending {
-            let sg = &mut self.sigs[s as usize];
-            if sg.had_val_before {
-                let nw = sg.width.div_ceil(64);
-                let mut any = false;
-                for w in 0..nw {
-                    let mut x = self.cur[sg.word0 + w] ^ self.bef[sg.word0 + w];
-                    any |= x != 0;
-                    while x != 0 {
-                        let b = x.trailing_zeros() as usize;
-                        x &= x - 1;
-                        let k = sg.bit0 + w * 64 + b;
-                        if self.cnt[k] == 0 {
-                            self.dirty.push(k as u32);
-                        }
-                        self.cnt[k] += 1;
-                    }
+    fn bump(&mut self, s: usize, w0: usize, nw: usize, bit0: usize, against_snap: bool) {
+        let mut any = false;
+        for w in 0..nw {
+            let other = if against_snap { self.snap[w0 + w] } else { self.bef[w0 + w] };
+            let mut x = self.cur[w0 + w] ^ other;
+            any |= x != 0;
+            while x != 0 {
+                let b = x.trailing_zeros() as usize;
+                x &= x - 1;
+                let k = bit0 + w * 64 + b;
+                if self.cnt[k] == 0 {
+                    self.dirty.push(k as u32);
                 }
-                if any {
-                    if self.scnt[s as usize] == 0 {
-                        self.sdirty.push(s);
-                    }
-                    self.scnt[s as usize] += 1;
-                }
+                self.cnt[k] += 1;
             }
-            sg.has_val = true;
         }
+        if any {
+            if self.scnt[s] == 0 {
+                self.sdirty.push(s as u32);
+            }
+            self.scnt[s] += 1;
+        }
+    }
+
+    /// --settled: a half-period boundary; every signal recorded since the last one is counted against its value there.
+    fn sample(&mut self) {
+        let since = std::mem::take(&mut self.since);
+        for &s in &since {
+            let s = s as usize;
+            let (w0, nw, bit0, valid) = {
+                let sg = &self.sigs[s];
+                (sg.word0, sg.width.div_ceil(64), sg.bit0, sg.snap_valid)
+            };
+            if valid {
+                self.bump(s, w0, nw, bit0, true);
+            }
+            self.snap[w0..w0 + nw].copy_from_slice(&self.cur[w0..w0 + nw]);
+            let sg = &mut self.sigs[s];
+            sg.snap_valid = true;
+            sg.in_since = false;
+        }
+        self.since = since;
+        self.since.clear();
+    }
+
+    fn end_instant(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        for &s in &pending {
+            if self.settled && !self.sigs[s as usize].raw {
+                let sg = &mut self.sigs[s as usize];
+                if !sg.in_since {
+                    sg.in_since = true;
+                    self.since.push(s);
+                }
+                sg.has_val = true;
+                continue;
+            }
+            let (hv, w0, nw, bit0) = {
+                let sg = &self.sigs[s as usize];
+                (sg.had_val_before, sg.word0, sg.width.div_ceil(64), sg.bit0)
+            };
+            if hv {
+                self.bump(s as usize, w0, nw, bit0, false);
+            }
+            self.sigs[s as usize].has_val = true;
+        }
+        self.pending = pending;
         self.pending.clear();
     }
 
@@ -180,6 +230,7 @@ fn main() -> io::Result<()> {
     let mut pos: Vec<String> = Vec::new();
     let (mut per_ps, mut start, mut frame_len) = (0.0f64, 0.0f64, 16.0f64);
     let (mut keep_file, mut keep_vcd): (Option<String>, Option<String>) = (None, None);
+    let mut settled = false;
     let mut i = 1;
     while i < args.len() {
         let a = &args[i];
@@ -193,8 +244,9 @@ fn main() -> io::Result<()> {
             "--frame" => frame_len = val().parse().unwrap_or_else(|_| die("--frame: a number of periods")),
             "--keep" => keep_file = Some(val()),
             "--keep-vcd" => keep_vcd = Some(val()),
+            "--settled" => settled = true,
             "-h" | "--help" => {
-                println!("usage: vcd_count (VCD|-) OUT --per PS [--start PER] [--frame PER] [--keep FILE --keep-vcd PATH]");
+                println!("usage: vcd_count (VCD|-) OUT --per PS [--start PER] [--frame PER] [--keep FILE --keep-vcd PATH] [--settled]");
                 return Ok(());
             }
             _ => pos.push(a.clone()),
@@ -202,7 +254,7 @@ fn main() -> io::Result<()> {
         i += 1;
     }
     if pos.len() != 2 || per_ps <= 0.0 || frame_len <= 0.0 {
-        die("usage: vcd_count (VCD|-) OUT --per PS [--start PER] [--frame PER] [--keep FILE --keep-vcd PATH]");
+        die("usage: vcd_count (VCD|-) OUT --per PS [--start PER] [--frame PER] [--keep FILE --keep-vcd PATH] [--settled]");
     }
     if keep_file.is_some() != keep_vcd.is_some() {
         die("--keep and --keep-vcd go together");
@@ -298,6 +350,9 @@ fn main() -> io::Result<()> {
                             touched: 0,
                             had_val_before: false,
                             keep: false,
+                            raw: false,
+                            snap_valid: false,
+                            in_since: false,
                         });
                         nwords += size.div_ceil(64);
                         nbits += size;
@@ -306,6 +361,9 @@ fn main() -> io::Result<()> {
                         s
                     }
                 };
+                if reference.starts_with("E_") {
+                    sigs[s].raw = true;
+                }
                 let full = format!("{}.{}", scope.join("."), reference);
                 let keep = keeps.iter().any(|k| full == *k || full.starts_with(&format!("{k}.")) || full.starts_with(&format!("{k}[")));
                 if keep {
@@ -348,9 +406,11 @@ fn main() -> io::Result<()> {
         out_bit: BufWriter::with_capacity(1 << 20, File::create(out.join("bit.u32"))?),
         out_cnt: BufWriter::with_capacity(1 << 20, File::create(out.join("count.u32"))?),
         nout: 0,
+        settled,
+        snap: vec![0; nwords],
+        since: Vec::new(),
     };
-    let frame_of = |tick: u64| -> i64 {
-        let t_per = (tick as f64) * ps_per_tick / per_ps;
+    let frame_of_per = |t_per: f64| -> i64 {
         if t_per < start {
             return -1;
         }
@@ -364,7 +424,10 @@ fn main() -> io::Result<()> {
         }
         k
     };
+    let frame_of = |tick: u64| -> i64 { frame_of_per((tick as f64) * ps_per_tick / per_ps) };
     c.frame = frame_of(0);
+    let half_ps = per_ps / 2.0;
+    let mut next_half: u64 = 1; // --settled: the next boundary is next_half * PER/2
     let (mut tick, mut nrec) = (0u64, 0u64);
     let mut in_comment = false;
     loop {
@@ -392,6 +455,19 @@ fn main() -> io::Result<()> {
                 c.end_instant();
                 tick = std::str::from_utf8(&l[1..]).ok().and_then(|s| s.parse().ok()).unwrap_or(tick);
                 c.instant += 1;
+                if settled {
+                    let t_ps = (tick as f64) * ps_per_tick;
+                    while (next_half as f64) * half_ps <= t_ps {
+                        // the half ending here lies in the frame of its middle
+                        let fb = frame_of_per(((next_half as f64) - 0.5) * half_ps / per_ps);
+                        if fb != c.frame {
+                            c.flush_frame()?;
+                            c.frame = fb;
+                        }
+                        c.sample();
+                        next_half += 1;
+                    }
+                }
                 let f = frame_of(tick);
                 if f != c.frame {
                     c.flush_frame()?;
@@ -442,6 +518,9 @@ fn main() -> io::Result<()> {
         }
     }
     c.end_instant();
+    if settled {
+        c.sample();
+    }
     c.flush_frame()?;
     c.out_bit.flush()?;
     c.out_cnt.flush()?;
