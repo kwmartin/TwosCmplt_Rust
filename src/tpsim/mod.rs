@@ -22,7 +22,9 @@
 //! The F3 check (`--netlist PATH`) runs against this crate's own `archsim` in-process — the
 //! advantage neither peer has: the functional reference is in the same binary.
 //!
-//!     tp_rust REQUEST.json RESULT.json [--summary SUM.yaml] [--netlist PATH]
+//! ```text
+//! tp_rust REQUEST.json RESULT.json [--summary SUM.yaml] [--netlist PATH] [--changes CHANGES.json]
+//! ```
 
 pub mod sim;
 pub mod write;
