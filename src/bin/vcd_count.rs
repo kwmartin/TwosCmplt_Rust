@@ -17,7 +17,8 @@
 //! the frames), frame_ptr.u64 (nframes + 1 offsets), bit.u32 and count.u32 (per frame, the bits that changed and how
 //! often; little-endian), sig_ptr.u64, sig.u32 and sigcount.u32 (per frame, the signals that changed and at how many
 //! instants: run_sim_ui charges a multi-bit signal that is not a bus in the capacitance table once per such instant). With --keep FILE --keep-vcd PATH it also writes a VCD of only the listed scopes and signals
-//! (one per line, e.g. TB_X.X.DUT.A: that scope or signal and everything below it), for the waveform viewer.
+//! (one per line, e.g. TB_X.X.DUT.A: that scope or signal and everything below it), for the waveform viewer. It holds an
+//! instant only when a listed signal has a record there, the first instant of each period, and the last one.
 //!
 //! --settled (2026-12-18, to compare with CarrySave's Arch Sim + Timing, which charges at most one transition per net
 //! per half period): a bit is counted once per half period [k*PER/2, (k+1)*PER/2) whose end value differs from its
@@ -222,6 +223,14 @@ impl Counter {
                 self.cur[word0 + b / 64] |= 1u64 << (b % 64);
             }
         }
+    }
+}
+
+/// Write the instant to the kept VCD, once, before its first record.
+fn kept_time(w: &mut impl Write, tick: &mut Option<u64>) -> io::Result<()> {
+    match tick.take() {
+        Some(t) => writeln!(w, "#{t}"),
+        None => Ok(()),
     }
 }
 
@@ -430,6 +439,8 @@ fn main() -> io::Result<()> {
     let mut next_half: u64 = 1; // --settled: the next boundary is next_half * PER/2
     let (mut tick, mut nrec) = (0u64, 0u64);
     let mut in_comment = false;
+    let mut kept_tick: Option<u64> = None; // --keep-vcd: the current instant, until it is written
+    let mut kept_per = i64::MIN;
     loop {
         line.clear();
         if rd.read_until(b'\n', &mut line)? == 0 {
@@ -474,8 +485,15 @@ fn main() -> io::Result<()> {
                     c.frame = f;
                 }
                 if let Some(w) = kv.as_mut() {
-                    w.write_all(l)?;
-                    w.write_all(b"\n")?;
+                    // written when a kept signal changes (kept_time); also once per period, flushed: SimLib
+                    // lib/vcd_progress.py reads how far the run is from the end of this file
+                    kept_tick = Some(tick);
+                    let per = ((tick as f64) * ps_per_tick / per_ps).floor() as i64;
+                    if per != kept_per {
+                        kept_per = per;
+                        kept_time(w, &mut kept_tick)?;
+                        w.flush()?;
+                    }
                 }
             }
             b'0' | b'1' | b'x' | b'X' | b'z' | b'Z' => {
@@ -484,6 +502,7 @@ fn main() -> io::Result<()> {
                     c.record(s, &l[..1]);
                     if c.sigs[s].keep {
                         if let Some(w) = kv.as_mut() {
+                            kept_time(w, &mut kept_tick)?;
                             w.write_all(l)?;
                             w.write_all(b"\n")?;
                         }
@@ -498,6 +517,7 @@ fn main() -> io::Result<()> {
                         c.record(s, bits);
                         if c.sigs[s].keep {
                             if let Some(w) = kv.as_mut() {
+                                kept_time(w, &mut kept_tick)?;
                                 w.write_all(l)?;
                                 w.write_all(b"\n")?;
                             }
@@ -509,6 +529,7 @@ fn main() -> io::Result<()> {
                 in_comment = l.starts_with(b"$comment") && !l.windows(4).any(|w| w == b"$end");
                 if let Some(w) = kv.as_mut() {
                     if !l.starts_with(b"$comment") {
+                        kept_time(w, &mut kept_tick)?;
                         w.write_all(l)?;
                         w.write_all(b"\n")?;
                     }
@@ -527,6 +548,7 @@ fn main() -> io::Result<()> {
     c.out_sig.flush()?;
     c.out_scnt.flush()?;
     if let Some(w) = kv.as_mut() {
+        kept_time(w, &mut kept_tick)?; // the end of the run
         w.flush()?;
     }
     let mut fp = BufWriter::new(File::create(out.join("frame_ptr.u64"))?);

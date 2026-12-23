@@ -78,3 +78,26 @@ $enddefinitions $end\n#0\n0!\n0\"\n#20\n1!\n1\"\n#30\n0!\n0\"\n#60\n1!\n#100\n0!
     assert_eq!(frame(1), vec![(0, 1)]);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn kept_times() {
+    // --keep-vcd, PER = 100 ps: an instant is written when a kept signal (a) has a record there, at the first instant of
+    // each period (110, 210: only b changes) and at the end (290); 20 and 150, where only b changes, are left out
+    let vcd = "$timescale 1ps $end\n$scope module T $end\n$var wire 1 ! a $end\n$var wire 1 \" b $end\n$upscope $end\n\
+$enddefinitions $end\n#0\n$dumpvars\n0!\n0\"\n$end\n#20\n1\"\n#50\n1!\n#110\n0\"\n#150\n1\"\n#210\n0\"\n#250\n0!\n#290\n1\"\n";
+    let dir = std::env::temp_dir().join(format!("vcd_count_keep_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (vp, kp, kv) = (dir.join("t.vcd"), dir.join("keep"), dir.join("keep.vcd"));
+    std::fs::write(&vp, vcd).unwrap();
+    std::fs::write(&kp, "T.a\n").unwrap();
+    let st = Command::new(env!("CARGO_BIN_EXE_vcd_count"))
+        .args([vp.to_str().unwrap(), dir.join("out").to_str().unwrap(), "--per", "100", "--frame", "1"])
+        .args(["--keep", kp.to_str().unwrap(), "--keep-vcd", kv.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let s = std::fs::read_to_string(&kv).unwrap();
+    let body = s.split("$enddefinitions $end\n").nth(1).unwrap();
+    assert_eq!(body, "#0\n$dumpvars\n0!\n$end\n#50\n1!\n#110\n#210\n#250\n0!\n#290\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
