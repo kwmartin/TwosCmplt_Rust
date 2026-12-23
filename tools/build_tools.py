@@ -1,11 +1,12 @@
-"""Build the programs of this crate that SimLib and verilogParse run, when their source is newer than the built program
+"""Build the programs of this crate (those SimLib, verilogParse and CarrySave run, and archsim_gen, archsim_run), when their source is newer than the built program
 (target/ is not in git, so a source that arrives by git is not built by itself).
 
   build_tools.py           build what is out of date (cargo decides; nothing to do: about 0.1 s)
   build_tools.py --look    only say whether something is out of date; changes nothing
 
 Exit status 0: all built and up to date. devsync runs it on both machines after each sync (verilogParse devsync.yaml
-`postcheck`, `postcheck_look`; designer, 2026-12-22: vcd_count, synced on 2026-12-17, was never built on g23).
+`postcheck`, `postcheck_look`; designer, 2026-12-22: vcd_count, synced on 2026-12-17, was never built on g23; the same day: tp_rust,
+built on g23 on 2026-12-14 before its option --changes was added, stopped Arch Sim + Timing with the Rust engine).
 """
 import argparse
 import os
@@ -15,7 +16,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TOOLS = ('vcd_count', 'vcd_filter')
+TOOLS = ('vcd_count', 'vcd_filter', 'tp_rust', 'archsim_gen', 'archsim_run')
 OUT = ROOT / 'target' / 'release'
 
 
