@@ -1381,6 +1381,13 @@ fn clock_and_checks(mut l: Loader) -> R<Loader> {
         }
     }
     let mut midclk: HashSet<u32> = HashSet::new();
+    // a cell clocked by a differential pair has inputs CP, CN and no CLK: CP is its CLK, CN the complement
+    if !l.inputs.iter().any(|n| n == "CLK") && l.inputs.iter().any(|n| n == "CP") {
+        mainclk.extend(l.net_id.get("CP"));
+        if l.inputs.iter().any(|n| n == "CN") {
+            midclk.extend(l.net_id.get("CN"));
+        }
+    }
     for _ in 0..4 {
         for k in 0..l.raw.len() {
             let m = match l.raw[k].cell.model {
@@ -1391,6 +1398,7 @@ fn clock_and_checks(mut l: Loader) -> R<Loader> {
             let (pa, pb) = match m {
                 ModelId::Buf => (l.raw[k].cell.pin("IN"), l.raw[k].cell.pin("OUT")),
                 ModelId::Se2diff => (l.raw[k].cell.pin("IN"), l.raw[k].cell.pin("OUTP")),
+                ModelId::Dbuf => (l.raw[k].cell.pin("DP"), l.raw[k].cell.pin("QP")),
                 _ => (None, None),
             };
             if let (Some(pa), Some(pb)) = (pa, pb) {
@@ -1409,6 +1417,7 @@ fn clock_and_checks(mut l: Loader) -> R<Loader> {
             // the complement falls mid-period: registers there load at the rising edge of CLK
             let (ia, ib) = match m {
                 ModelId::Se2diff => (l.raw[k].cell.pin("IN"), l.raw[k].cell.pin("OUTN")),
+                ModelId::Dbuf => (l.raw[k].cell.pin("DP"), l.raw[k].cell.pin("QN")),
                 ModelId::Inv => (l.raw[k].cell.pin("IN"), l.raw[k].cell.pin("OUT")),
                 _ => (None, None),
             };
@@ -1605,7 +1614,8 @@ fn compile_mkind(m: ModelId, cname: &str, pins: &[PinDef], def: &Y) -> R<MKind> 
             }
         }
         ModelId::Reg => MKind::QpD { d: need("D")?, qp: idx("QP"), qn: NO_PIN },
-        ModelId::Jk | ModelId::Ter => MKind::ZeroOne { qp: idx("QP"), qn: idx("QN") },
+        ModelId::Dbuf => MKind::Dbuf { dp: need("DP")?, dn: need("DN")?, qp: idx("QP"), qn: idx("QN") },
+        ModelId::Jk | ModelId::Ter | ModelId::Tdr => MKind::ZeroOne { qp: idx("QP"), qn: idx("QN") },
         ModelId::Se2diff => MKind::Se2Diff {
             inp: need("IN")?,
             enbl: if idx("ENBL") != NO_PIN { idx("ENBL") } else { idx("E") },
@@ -1706,6 +1716,7 @@ fn compile_skind(sq: SeqId, cname: &str, pins: &[PinDef]) -> R<SKind> {
         SeqId::Jk => SKind::Jk { j: need("J")?, k: need("K")?, r: need("R")?, qp, qn },
         SeqId::Der => SKind::Der { d: need("D")?, r: need("R")?, qp, qn },
         SeqId::Ter => SKind::Ter { t: need("T")?, r: need("R")?, qp, qn },
+        SeqId::Tdr => SKind::Tdr { l: need("L")?, li: need("LI")?, t: need("T")?, r: need("R")?, qp, qn },
         SeqId::Rg => SKind::Rg { d: need("D")?, init: need("INIT")?, qp },
         SeqId::Ler => SKind::Ler { d: need("D")?, r: need("R")?, l: need("L")?, qp, qn },
         SeqId::Rec => SKind::Rec { bs: need("BS")?, data: idx("DATA"), dat_bs: idx("DAT_BS") },

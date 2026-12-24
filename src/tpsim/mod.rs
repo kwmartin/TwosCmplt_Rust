@@ -111,8 +111,8 @@ pub struct Leaf {
 /// the power-up period).
 #[derive(Clone, Debug)]
 pub struct PeriodInput {
-    pub a: Vec<i64>,
-    pub b: Vec<i64>,
+    pub a: Vec<Vec<u64>>, // per bus: 64-bit words, the lowest first (a bus may have any width)
+    pub b: Vec<Vec<u64>>,
     pub t: Vec<f64>,
     pub sa: i64,
     pub sb: i64,
@@ -174,9 +174,16 @@ fn i64v(x: &J) -> i64 {
     }
 }
 
-/// The bus values (`periods[].a/.b`): the export validates them `< 2**53`, so i64 suffices.
-fn i64vec(x: &J) -> Vec<i64> {
-    x.as_arr().map(|a| a.iter().map(i64v).collect()).unwrap_or_default()
+/// The bus values (`periods[].a/.b`): hex text, one per bus.
+fn hexvec(x: Option<&J>) -> R<Vec<Vec<u64>>> {
+    x.and_then(|v| v.as_arr())
+        .ok_or_else(|| "period: a or b is not a list".to_string())?
+        .iter()
+        .map(|v| match v {
+            J::Str(s) => crate::archsim::hex_to_limbs(s),
+            _ => Err("period: an input value is not hex text (made by an older lib/tp_swift.py)".to_string()),
+        })
+        .collect()
 }
 
 fn fvec(x: &J) -> Vec<f64> {
@@ -331,8 +338,8 @@ pub fn load_req(path: &Path) -> R<Req> {
         .iter()
         .map(|p| {
             Ok(PeriodInput {
-                a: p.get("a").map(i64vec).unwrap_or_default(),
-                b: p.get("b").map(i64vec).unwrap_or_default(),
+                a: hexvec(p.get("a"))?,
+                b: hexvec(p.get("b"))?,
                 t: p.get("t").map(fvec).unwrap_or_default(),
                 sa: p.get("sa").map(i64v).unwrap_or(-1),
                 sb: p.get("sb").map(i64v).unwrap_or(-1),

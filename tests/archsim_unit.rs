@@ -11,7 +11,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use twoscmplt_lib::archsim::{hex_to_limbs, model_names, State, Struct, STD28_DEF};
+use twoscmplt_lib::archsim::{hex_to_limbs, model_names, std28, State, Struct};
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -32,14 +32,14 @@ fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
 }
 
 fn std28_here() -> bool {
-    Path::new(STD28_DEF).exists()
+    std28().exists()
 }
 
 fn skip_without_std28(name: &str) -> bool {
     if std28_here() {
         false
     } else {
-        eprintln!("skipped {name}: {STD28_DEF} not present");
+        eprintln!("skipped {name}: {} not present", std28().display());
         true
     }
 }

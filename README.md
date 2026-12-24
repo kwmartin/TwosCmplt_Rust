@@ -80,3 +80,7 @@ stimulus, both modes, 0 differences required) passed on 2026-12-11.
   the vectors file has anchors and keeps its own parser). Generated straight-line code for the
   hottest cells — the layer Swift's `ArchStructCodegen` and Julia's `FastGen` add on top,
   about 4x further — is deliberate future work.
+
+## Licence
+
+Apache License 2.0 (`LICENSE.txt`).

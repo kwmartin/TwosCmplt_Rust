@@ -136,7 +136,7 @@ fn f3_check(sim: &TpSim, netlist: &str) -> Result<i64, String> {
             let Some(&idx) = imap.get(b.as_str()) else {
                 return Err(format!("{}: bus {b} is not an input", s.name));
             };
-            vals[idx] = hex_to_limbs(&format!("{:x}", p.b[j]))?;
+            vals[idx] = p.b[j].clone();
         }
         seq.push(vals);
     }

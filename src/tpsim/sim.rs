@@ -479,10 +479,9 @@ impl TpSim {
     }
 
     /// TpJulia.jl `setInputs!` (lines 371-379): the constants, then the bench inputs — a clock
-    /// input takes the half index h, the others bit `bit` of bus `bus`'s value. A bit index at
-    /// or above 64 is refused loudly (the u64 shift limit; it never fires in the set, the top
-    /// inputs being <= 24 bits).
-    fn set_inputs(&mut self, vals: &[i64], h: u8) -> R<()> {
+    /// input takes the half index h, the others bit `bit` of bus `bus`'s value (64-bit words,
+    /// the lowest first; a bit above them is 0).
+    fn set_inputs(&mut self, vals: &[Vec<u64>], h: u8) -> R<()> {
         for x in self.v.iter_mut() {
             *x = 0;
         }
@@ -494,12 +493,6 @@ impl TpSim {
             if isclk == 1 {
                 self.v[n] = h;
             } else {
-                if bit >= 64 {
-                    return Err(format!(
-                        "input bit index {bit} of net {} is >= 64 (the u64 shift limit)",
-                        self.r.net_names[n]
-                    ));
-                }
                 let bus = bus as usize;
                 if bus >= vals.len() {
                     return Err(format!(
@@ -507,7 +500,7 @@ impl TpSim {
                         self.r.net_names[n]
                     ));
                 }
-                self.v[n] = (((vals[bus] as u64) >> bit) & 1) as u8;
+                self.v[n] = vals[bus].get(bit as usize / 64).map_or(0, |w| ((w >> (bit % 64)) & 1) as u8);
             }
         }
         Ok(())
@@ -611,7 +604,7 @@ impl TpSim {
     /// TimedSim.power_up (tp_sim.py lines 88-108; TpJulia.jl `powerUp!`, lines 439-465): the
     /// start state (init pins, else 0) and the settled values of half B of period 0 — two
     /// untimed halves, the second seeing the first's settled values as `old`.
-    fn power_up(&mut self, vals: &[i64]) -> R<()> {
+    fn power_up(&mut self, vals: &[Vec<u64>]) -> R<()> {
         for h in 0u8..2 {
             self.set_inputs(vals, h)?;
             for li in 0..self.n_leaves {
@@ -659,7 +652,7 @@ impl TpSim {
 
     /// TimedSim.half (tp_sim.py lines 111-221; TpJulia.jl `half!`, lines 503-708): one timed
     /// half — values, times (period ps), energies and register checks.
-    fn half(&mut self, vals: &[i64], tin: &[f64], h: u8) -> R<()> {
+    fn half(&mut self, vals: &[Vec<u64>], tin: &[f64], h: u8) -> R<()> {
         let t_start = if h == 0 { 0.0 } else { self.per / 2.0 };
         self.set_inputs(vals, h)?;
         self.half_id += 1;

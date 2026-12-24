@@ -46,10 +46,20 @@ pub mod sim;
 pub use models::{ModelId, SeqId};
 pub use sim::{State, StepOut, Struct};
 
-/// The std28_lib root the three peers hard-code (Python `arch_netlist.STD28`, Swift
-/// `ArchStruct.std28`, Julia `ArchStruct.STD28`); the environment variable `TWOSCMLTPLIB_STD28`
-/// overrides it.
+/// The designer's std28_lib, used when neither the environment variable `TWOSCMLTPLIB_STD28` nor a
+/// `std28_lib` beside this package (a DigRepo copy) gives one: `std28()`.
 pub const STD28_DEF: &str = "/home/martin/.xschem/verilogParse/lib/std28_lib";
+/// The cell library root: `TWOSCMLTPLIB_STD28`, else `std28_lib` beside this package, else
+/// `STD28_DEF`; the rule of the Swift and Julia ports.
+pub fn std28() -> std::path::PathBuf {
+    if let Ok(e) = std::env::var("TWOSCMLTPLIB_STD28") {
+        if !e.is_empty() {
+            return e.into();
+        }
+    }
+    let beside = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).with_file_name("std28_lib");
+    if beside.is_dir() { beside } else { STD28_DEF.into() }
+}
 /// The supply pin name skipped everywhere (Python `SUPPLY`).
 pub const SUPPLY: &str = "VDD,VSS";
 /// Sentinel net id for a constant bit — never interned (Python's `('1', v)` references).
@@ -149,6 +159,7 @@ pub fn model_names() -> Vec<&'static str> {
         ModelId::Nor2, ModelId::Se2diff, ModelId::Der, ModelId::Ter, ModelId::Rg, ModelId::Rec,
         ModelId::Dx, ModelId::Ler, ModelId::Dr, ModelId::Regs, ModelId::CsaA3, ModelId::CsaA2s1,
         ModelId::CsaA2s1e, ModelId::Cla, ModelId::Inc, ModelId::Lut, ModelId::DtctZero,
+        ModelId::Dbuf, ModelId::Tdr,
     ] {
         v.push(id.name());
     }

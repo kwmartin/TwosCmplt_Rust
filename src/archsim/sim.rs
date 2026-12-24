@@ -220,7 +220,7 @@ impl Struct {
     }
 
     /// As `new`, with an explicit std28_lib root; `None` falls back to the environment variable
-    /// `TWOSCMLTPLIB_STD28`, then to `super::STD28_DEF`.
+    /// `TWOSCMLTPLIB_STD28` and the other places of `super::std28`.
     pub fn with_std28(
         path: impl AsRef<Path>,
         use_models: bool,
@@ -228,9 +228,7 @@ impl Struct {
     ) -> R<Rc<Struct>> {
         let root: PathBuf = match std28 {
             Some(r) => r.into(),
-            None => std::env::var("TWOSCMLTPLIB_STD28")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| PathBuf::from(super::STD28_DEF)),
+            None => super::std28(),
         };
         let mut cache: HashMap<PathBuf, Rc<Struct>> = HashMap::new();
         super::reader::load_cached(&root, &mut cache, path.as_ref(), use_models)

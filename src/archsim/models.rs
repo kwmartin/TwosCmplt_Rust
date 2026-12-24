@@ -13,11 +13,12 @@ use crate::archsim::R;
 pub type PIdx = u16;
 pub const NO_PIN: PIdx = u16::MAX;
 
-/// The 29 keys of Python's `MODELS` (its `SEQ` keys are all also `MODELS` keys).
+/// The 31 keys of Python's `MODELS` (its `SEQ` keys are all also `MODELS` keys).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelId {
     Xor3, Maj3, Xor2, Buf, Inv, Tilo, Tihi, Mux, Reg, Jk, Xnor2, Nand2, Nor2, Se2diff, Der, Ter,
     Rg, Rec, Dx, Ler, Dr, Regs, CsaA3, CsaA2s1, CsaA2s1e, Cla, Inc, Lut, DtctZero,
+    Dbuf, Tdr,
 }
 
 impl ModelId {
@@ -34,6 +35,7 @@ impl ModelId {
             ModelId::CsaA2s1e => "csa_a2s1e", ModelId::Cla => "cla",
             ModelId::Inc => "inc", ModelId::Lut => "lut",
             ModelId::DtctZero => "dtct_zero",
+            ModelId::Dbuf => "dbuf", ModelId::Tdr => "tdr",
         }
     }
     pub fn from_name(s: &str) -> Option<ModelId> {
@@ -49,19 +51,20 @@ impl ModelId {
             "csa_a2s1e" => ModelId::CsaA2s1e, "cla" => ModelId::Cla,
             "inc" => ModelId::Inc, "lut" => ModelId::Lut,
             "dtct_zero" => ModelId::DtctZero,
+            "dbuf" => ModelId::Dbuf, "tdr" => ModelId::Tdr,
             _ => return None,
         })
     }
 }
 
-/// The 10 keys of Python's `SEQ`, with its `CLEAR` (active-high clear pin), `ALOAD` (active-high
+/// The 11 keys of Python's `SEQ`, with its `CLEAR` (active-high clear pin), `ALOAD` (active-high
 /// async load: pin, value pin) and `CLOCK` (clock pin) tables, verbatim:
-///   CLEAR = dr:R der:R ter:R rg:INIT reg:INIT jk:R
+///   CLEAR = dr:R der:R ter:R tdr:R rg:INIT reg:INIT jk:R
 ///   ALOAD = dx:(INIT,D0) regs:(INIT,SET_) ler:(R,D)
-///   CLOCK = ler,dx,dr,regs,reg,jk,rg,rec:CLK  der,ter:CP
+///   CLOCK = ler,dx,dr,regs,reg,jk,rg,rec:CLK  der,ter,tdr:CP
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeqId {
-    Dx, Dr, Regs, Reg, Jk, Der, Ter, Rg, Ler, Rec,
+    Dx, Dr, Regs, Reg, Jk, Der, Ter, Rg, Ler, Rec, Tdr,
 }
 
 impl SeqId {
@@ -69,20 +72,20 @@ impl SeqId {
         match self {
             SeqId::Dx => "dx", SeqId::Dr => "dr", SeqId::Regs => "regs", SeqId::Reg => "reg",
             SeqId::Jk => "jk", SeqId::Der => "der", SeqId::Ter => "ter", SeqId::Rg => "rg",
-            SeqId::Ler => "ler", SeqId::Rec => "rec",
+            SeqId::Ler => "ler", SeqId::Rec => "rec", SeqId::Tdr => "tdr",
         }
     }
     pub fn from_name(s: &str) -> Option<SeqId> {
         Some(match s {
             "dx" => SeqId::Dx, "dr" => SeqId::Dr, "regs" => SeqId::Regs, "reg" => SeqId::Reg,
             "jk" => SeqId::Jk, "der" => SeqId::Der, "ter" => SeqId::Ter, "rg" => SeqId::Rg,
-            "ler" => SeqId::Ler, "rec" => SeqId::Rec,
+            "ler" => SeqId::Ler, "rec" => SeqId::Rec, "tdr" => SeqId::Tdr,
             _ => return None,
         })
     }
     pub fn clear(self) -> Option<&'static str> {
         match self {
-            SeqId::Dr | SeqId::Der | SeqId::Ter | SeqId::Jk => Some("R"),
+            SeqId::Dr | SeqId::Der | SeqId::Ter | SeqId::Tdr | SeqId::Jk => Some("R"),
             SeqId::Rg | SeqId::Reg => Some("INIT"),
             _ => None, // dx, regs, ler, reg... no active-high clear (Python's CLEAR table)
         }
@@ -97,7 +100,7 @@ impl SeqId {
     }
     pub fn clock(self) -> &'static str {
         match self {
-            SeqId::Der | SeqId::Ter => "CP",
+            SeqId::Der | SeqId::Ter | SeqId::Tdr => "CP",
             _ => "CLK",
         }
     }
@@ -140,6 +143,8 @@ pub enum MKind {
     QpD { d: PIdx, qp: PIdx, qn: PIdx },
     /// regs steady state: QP = IN_, QN = ~IN_ & ((1<<qn_w)-1)
     QpIn { inp: PIdx, qp: PIdx, qn: PIdx, qn_w: u32 },
+    /// differential buffer (DG_DIFF_BFR): QP = DP, QN = DN
+    Dbuf { dp: PIdx, dn: PIdx, qp: PIdx, qn: PIdx },
     /// update-pulse generators idle: QP = 0, QN = 1 (jk, ter)
     ZeroOne { qp: PIdx, qn: PIdx },
     /// rec without `state: true`: its existing DAT_BS/DATA pins mirror BS (0 without a BS pin)
@@ -237,6 +242,15 @@ pub fn run_model(k: &MKind, p: &mut [u64]) -> R<()> {
                 put(p, i, v);
             }
         }
+        MKind::Dbuf { dp, dn, qp, qn } => {
+            let (a, b) = (g(*dp), g(*dn));
+            if *qp != NO_PIN {
+                put(p, *qp, a);
+            }
+            if *qn != NO_PIN {
+                put(p, *qn, b);
+            }
+        }
         MKind::DtctZero { d, zero } => {
             let v = u64::from(g(*d) == 0);
             put(p, *zero, v);
@@ -306,6 +320,8 @@ pub enum SKind {
     Jk { j: PIdx, k: PIdx, r: PIdx, qp: PIdx, qn: PIdx },
     Der { d: PIdx, r: PIdx, qp: PIdx, qn: PIdx },
     Ter { t: PIdx, r: PIdx, qp: PIdx, qn: PIdx },
+    /// DG_TDR_6X2: Q <= L ? LI : Q ^ T, R clears
+    Tdr { l: PIdx, li: PIdx, t: PIdx, r: PIdx, qp: PIdx, qn: PIdx },
     Rg { d: PIdx, init: PIdx, qp: PIdx },
     Ler { d: PIdx, r: PIdx, l: PIdx, qp: PIdx, qn: PIdx },
     /// recorder (OUT_BUS20, OUT_BUS24: always @(negedge CLK) DATA <= BS): the stored bus on DATA and DAT_BS
@@ -333,13 +349,14 @@ impl SKind {
             SKind::Rg { .. } => SeqId::Rg,
             SKind::Ler { .. } => SeqId::Ler,
             SKind::Rec { .. } => SeqId::Rec,
+            SKind::Tdr { .. } => SeqId::Tdr,
         }
     }
     pub fn qp_pin(&self) -> PIdx {
         match self {
             SKind::Dx { qp, .. } | SKind::Dr { qp, .. } | SKind::Regs { qp, .. }
             | SKind::Reg { qp, .. } | SKind::Jk { qp, .. } | SKind::Der { qp, .. }
-            | SKind::Ter { qp, .. } | SKind::Rg { qp, .. } | SKind::Ler { qp, .. } => *qp,
+            | SKind::Ter { qp, .. } | SKind::Tdr { qp, .. } | SKind::Rg { qp, .. } | SKind::Ler { qp, .. } => *qp,
             SKind::Rec { data, .. } => *data,
         }
     }
@@ -354,7 +371,7 @@ impl SKind {
         match self {
             SKind::Dx { qn, .. } | SKind::Dr { qn, .. } | SKind::Regs { qn, .. }
             | SKind::Jk { qn, .. } | SKind::Der { qn, .. } | SKind::Ter { qn, .. }
-            | SKind::Ler { qn, .. } => *qn,
+            | SKind::Tdr { qn, .. } | SKind::Ler { qn, .. } => *qn,
             _ => NO_PIN,
         }
     }
@@ -436,6 +453,15 @@ impl SKind {
                 }
             }
             SKind::Rec { bs, .. } => pv(p, *bs),
+            SKind::Tdr { l, li, t, r, .. } => {
+                if pv(p, *r) != 0 {
+                    0
+                } else if pv(p, *l) != 0 {
+                    pv(p, *li)
+                } else {
+                    st ^ pv(p, *t)
+                }
+            }
         }
     }
     /// The power-up source pin (read from the period's INPUTS, as arch_netlist.py does).

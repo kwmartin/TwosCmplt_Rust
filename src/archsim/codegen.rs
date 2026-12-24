@@ -185,6 +185,14 @@ fn gen_model(mk: &MKind, pre: &mut Vec<String>) -> Result<Vec<(PIdx, String)>, S
                 put(i, g(*bs));
             }
         }
+        MKind::Dbuf { dp, dn, qp, qn } => {
+            if *qp != NO_PIN {
+                put(*qp, g(*dp));
+            }
+            if *qn != NO_PIN {
+                put(*qn, g(*dn));
+            }
+        }
         MKind::DtctZero { d, zero } => put(*zero, format!("if {} == 0 {{ 1u64 }} else {{ 0u64 }}", g(*d))),
         MKind::Csa { a, b, c, enbl, inv, cin, sum, cry, n } => {
             if !(*n >= 1 && *n <= 63) {
