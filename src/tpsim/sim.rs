@@ -539,6 +539,8 @@ impl TpSim {
                     0 => qq = prev[pin(ft.p_d)],
                     1 => qq ^= prev[pin(ft.p_t)],
                     2 => qq = if prev[pin(ft.p_l)] != 0 { prev[pin(ft.p_d)] } else { qq },
+                    // load_toggle: L ? D : Q xor T
+                    4 => qq = if prev[pin(ft.p_l)] != 0 { prev[pin(ft.p_d)] } else { qq ^ prev[pin(ft.p_t)] },
                     // jk: Q ? ~K : J (lib/tp_sim.py NEXT)
                     _ => qq = if qq != 0 { prev[pin(ft.p_k)] ^ 1 } else { prev[pin(ft.p_j)] },
                 }

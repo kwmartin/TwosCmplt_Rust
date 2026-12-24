@@ -1398,7 +1398,7 @@ fn clock_and_checks(mut l: Loader) -> R<Loader> {
             let (pa, pb) = match m {
                 ModelId::Buf => (l.raw[k].cell.pin("IN"), l.raw[k].cell.pin("OUT")),
                 ModelId::Se2diff => (l.raw[k].cell.pin("IN"), l.raw[k].cell.pin("OUTP")),
-                ModelId::Dbuf => (l.raw[k].cell.pin("DP"), l.raw[k].cell.pin("QP")),
+                ModelId::Dbuf => (l.raw[k].cell.pin("DP"), l.raw[k].cell.pin("QP").or(l.raw[k].cell.pin("OP"))),
                 _ => (None, None),
             };
             if let (Some(pa), Some(pb)) = (pa, pb) {
@@ -1417,7 +1417,7 @@ fn clock_and_checks(mut l: Loader) -> R<Loader> {
             // the complement falls mid-period: registers there load at the rising edge of CLK
             let (ia, ib) = match m {
                 ModelId::Se2diff => (l.raw[k].cell.pin("IN"), l.raw[k].cell.pin("OUTN")),
-                ModelId::Dbuf => (l.raw[k].cell.pin("DP"), l.raw[k].cell.pin("QN")),
+                ModelId::Dbuf => (l.raw[k].cell.pin("DP"), l.raw[k].cell.pin("QN").or(l.raw[k].cell.pin("ON"))),
                 ModelId::Inv => (l.raw[k].cell.pin("IN"), l.raw[k].cell.pin("OUT")),
                 _ => (None, None),
             };
@@ -1614,7 +1614,10 @@ fn compile_mkind(m: ModelId, cname: &str, pins: &[PinDef], def: &Y) -> R<MKind> 
             }
         }
         ModelId::Reg => MKind::QpD { d: need("D")?, qp: idx("QP"), qn: NO_PIN },
-        ModelId::Dbuf => MKind::Dbuf { dp: need("DP")?, dn: need("DN")?, qp: idx("QP"), qn: idx("QN") },
+        ModelId::Dbuf => {
+            let either = |a: &str, b: &str| if idx(a) != NO_PIN { idx(a) } else { idx(b) }; // QP, QN or OP, ON
+            MKind::Dbuf { dp: need("DP")?, dn: need("DN")?, qp: either("QP", "OP"), qn: either("QN", "ON") }
+        }
         ModelId::Jk | ModelId::Ter | ModelId::Tdr => MKind::ZeroOne { qp: idx("QP"), qn: idx("QN") },
         ModelId::Se2diff => MKind::Se2Diff {
             inp: need("IN")?,
@@ -1716,7 +1719,7 @@ fn compile_skind(sq: SeqId, cname: &str, pins: &[PinDef]) -> R<SKind> {
         SeqId::Jk => SKind::Jk { j: need("J")?, k: need("K")?, r: need("R")?, qp, qn },
         SeqId::Der => SKind::Der { d: need("D")?, r: need("R")?, qp, qn },
         SeqId::Ter => SKind::Ter { t: need("T")?, r: need("R")?, qp, qn },
-        SeqId::Tdr => SKind::Tdr { l: need("L")?, li: need("LI")?, t: need("T")?, r: need("R")?, qp, qn },
+        SeqId::Tdr => SKind::Tdr { l: need("L")?, li: need("LI").or_else(|_| need("D"))?, t: need("T")?, r: need("R")?, qp, qn },
         SeqId::Rg => SKind::Rg { d: need("D")?, init: need("INIT")?, qp },
         SeqId::Ler => SKind::Ler { d: need("D")?, r: need("R")?, l: need("L")?, qp, qn },
         SeqId::Rec => SKind::Rec { bs: need("BS")?, data: idx("DATA"), dat_bs: idx("DAT_BS") },

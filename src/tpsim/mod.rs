@@ -62,7 +62,7 @@ pub struct GateType {
     pub trans: Vec<GateTrans>,
 }
 
-/// A flip-flop type: the next-state kind (0 = d, 1 = toggle, 2 = load_enable, 3 = jk), the pin indices
+/// A flip-flop type: the next-state kind (0 = d, 1 = toggle, 2 = load_enable, 3 = jk, 4 = load_toggle), the pin indices
 /// (-1 = absent), the energies, hold, the data pins with their setup limits per edge.
 #[derive(Clone, Debug)]
 pub struct FFType {
