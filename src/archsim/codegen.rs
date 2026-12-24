@@ -180,11 +180,12 @@ fn gen_model(mk: &MKind, pre: &mut Vec<String>) -> Result<Vec<(PIdx, String)>, S
             put(*qp, "0u64".into());
             put(*qn, "1u64".into());
         }
-        MKind::RecZero { pins } => {
+        MKind::Rec { bs, pins } => {
             for &i in pins {
-                put(i, "0u64".into());
+                put(i, g(*bs));
             }
         }
+        MKind::DtctZero { d, zero } => put(*zero, format!("if {} == 0 {{ 1u64 }} else {{ 0u64 }}", g(*d))),
         MKind::Csa { a, b, c, enbl, inv, cin, sum, cry, n } => {
             if !(*n >= 1 && *n <= 63) {
                 return Err(format!("csa width {n} outside 1..=63"));
@@ -246,6 +247,10 @@ fn gen_chunk(s: &Struct, k: usize, i: usize, phase: u8, out: &mut Vec<String>) -
             let qp = sk.qp_pin();
             if qp != NO_PIN {
                 gen_write(&pl.conns[qp as usize].runs[i], "q", &mut b);
+            }
+            let qp2 = sk.qp2_pin();
+            if qp2 != NO_PIN {
+                gen_write(&pl.conns[qp2 as usize].runs[i], "q", &mut b);
             }
             let qn = sk.qn_pin();
             if qn != NO_PIN {

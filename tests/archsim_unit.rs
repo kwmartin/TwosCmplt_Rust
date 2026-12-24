@@ -194,6 +194,55 @@ instances:
     assert_eq!(st[0], got[0]);
     let _ = State::default(); // State is chainable from outside; run_cycles does it internally
 }
+
+// ---- 2b. the recorder, a register bank without SET_, and the zero detector -------------------
+
+#[test]
+fn recorder_bank_without_set_and_zero_detector() {
+    if skip_without_std28("recorder_bank_without_set_and_zero_detector") {
+        return;
+    }
+    let dir = tmp("rec");
+    let yml = write(
+        &dir,
+        "tst_rec.yml",
+        r#"block: {name: TST_REC}
+inputs:
+  - {name: CLK, width: 1}
+  - {name: INIT, width: 1}
+  - {name: D, width: 24}
+outputs:
+  - {name: DAT, width: 24}
+  - {name: QP, width: 18}
+  - {name: QN, width: 18}
+  - {name: Z, width: 1}
+cells:
+  OUT_BUS24: {sym: km_lib/sym/OUT_BUS24.sym, model: rec, state: true}
+  KM_REGS18: {sym: km_lib/sym/KM_REGS18.sym, model: regs, state: true}
+  KM_DTCT_ZERO: {sym: km_lib/sym/KM_DTCT_ZERO.sym, model: dtct_zero}
+instances:
+  - {name: BS, cell: OUT_BUS24, level: 0, pins: {BS: "D[23:0]", CLK: CLK, DAT_BS: "DAT[23:0]"}}
+  - {name: RG, cell: KM_REGS18, level: 0,
+     pins: {CLK: CLK, INIT: INIT, IN_: "D[17:0]", QP: "QP[17:0]", QN: "QN[17:0]"}}
+  - {name: DZ, cell: KM_DTCT_ZERO, level: 0, pins: {D: "D[7:0]", ZERO: Z}}
+"#,
+    );
+    let s = Struct::new(&yml, true).expect("load");
+    let seq = vec![
+        ins(&[("CLK", "0"), ("INIT", "0"), ("D", "abcd00")]),
+        ins(&[("CLK", "0"), ("INIT", "0"), ("D", "012301")]),
+        ins(&[("CLK", "0"), ("INIT", "1"), ("D", "3ffff")]),
+        ins(&[("CLK", "0"), ("INIT", "0"), ("D", "0")]),
+    ];
+    let got = rows(&s, &seq, &["DAT", "QP", "QN", "Z"]);
+    // The recorder and the bank show the bus of the period before (0 at power-up); INIT high holds the bank at 0
+    // within the period and loads 0 at the edge, since KM_REGS18 has no SET_; ZERO = (D[7:0] == 0), no delay.
+    assert_eq!(got[0], ["0", "0", "3ffff", "1"]);
+    assert_eq!(got[1], ["abcd00", "3cd00", "32ff", "0"]);
+    assert_eq!(got[2], ["12301", "0", "3ffff", "0"]);
+    assert_eq!(got[3], ["3ffff", "0", "3ffff", "1"]);
+}
+
 // ---- 3. the two-phase Moore rule: a state-flagged body vs the same body unflagged -----------
 
 const CHILD_YML: &str = r#"block: {name: CHILD}

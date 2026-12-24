@@ -1621,8 +1621,9 @@ fn compile_mkind(m: ModelId, cname: &str, pins: &[PinDef], def: &Y) -> R<MKind> 
                 let i = idx(k);
                 (i != NO_PIN).then_some(i)
             }).collect();
-            MKind::RecZero { pins: found }
+            MKind::Rec { bs: idx("BS"), pins: found }
         }
+        ModelId::DtctZero => MKind::DtctZero { d: need("D")?, zero: need("ZERO")? },
         ModelId::Regs => {
             let iw = width("IN_").ok_or_else(|| format!("cell {cname}: model regs: no pin IN_"))?;
             MKind::QpIn { inp: idx("IN_"), qp: idx("QP"), qn: idx("QN"), qn_w: iw }
@@ -1698,7 +1699,8 @@ fn compile_skind(sq: SeqId, cname: &str, pins: &[PinDef]) -> R<SKind> {
         SeqId::Dr => SKind::Dr { d: need("D")?, r: need("R")?, qp, qn },
         SeqId::Regs => {
             let qw = pins.iter().find(|p| p.key == "QP").map(|p| p.width).unwrap_or(0);
-            SKind::Regs { inp: need("IN_")?, set_: need("SET_")?, init: need("INIT")?, qp, qn, qn_w: qw }
+            // SET_ may be absent (KM_REGS18): the bank then loads 0, as Python's p.get('SET_', 0)
+            SKind::Regs { inp: need("IN_")?, set_: idx("SET_"), init: need("INIT")?, qp, qn, qn_w: qw }
         }
         SeqId::Reg => SKind::Reg { d: need("D")?, init: need("INIT")?, qp },
         SeqId::Jk => SKind::Jk { j: need("J")?, k: need("K")?, r: need("R")?, qp, qn },
@@ -1706,6 +1708,7 @@ fn compile_skind(sq: SeqId, cname: &str, pins: &[PinDef]) -> R<SKind> {
         SeqId::Ter => SKind::Ter { t: need("T")?, r: need("R")?, qp, qn },
         SeqId::Rg => SKind::Rg { d: need("D")?, init: need("INIT")?, qp },
         SeqId::Ler => SKind::Ler { d: need("D")?, r: need("R")?, l: need("L")?, qp, qn },
+        SeqId::Rec => SKind::Rec { bs: need("BS")?, data: idx("DATA"), dat_bs: idx("DAT_BS") },
     })
 }
 

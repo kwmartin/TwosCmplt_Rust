@@ -599,7 +599,8 @@ fn seq_metas(s: &Struct) -> Vec<SeqMeta> {
             SeqMeta {
                 clr: id.clear().and_then(|k| pl.cell.pin(k)).map(|i| i as PIdx),
                 al: id.aload().and_then(|(a, v)| {
-                    Some((pl.cell.pin(a)? as PIdx, pl.cell.pin(v)? as PIdx))
+                    // no value pin (KM_REGS18 has no SET_): NO_PIN, loads 0, as Python's pin_of
+                    Some((pl.cell.pin(a)? as PIdx, pl.cell.pin(v).map_or(NO_PIN, |i| i as PIdx)))
                 }),
                 clkpd: pl.cell.pin(id.clock()).map(|i| i as PIdx),
             }
@@ -859,6 +860,10 @@ impl Struct {
                     let v = sk.q_value(val);
                     Self::put_pin(&mut b.arena, &pl.conns[qp as usize].runs[i], v);
                 }
+                let qp2 = sk.qp2_pin();
+                if qp2 != NO_PIN {
+                    Self::put_pin(&mut b.arena, &pl.conns[qp2 as usize].runs[i], sk.q_value(val));
+                }
                 let qn = sk.qn_pin();
                 if qn != NO_PIN {
                     if let Some(v) = sk.qn_value(val) {
@@ -982,7 +987,7 @@ fn settle_half_impl(
                 if let Some((ip, vp)) = meta.al {
                     let initv = Struct::gather(&b.arena, &pl.conns[ip as usize].runs[i]);
                     if initv != 0 {
-                        let val = Struct::gather(&b.arena, &pl.conns[vp as usize].runs[i]);
+                        let val = if vp == NO_PIN { 0 } else { Struct::gather(&b.arena, &pl.conns[vp as usize].runs[i]) };
                         if forced[slot] != Some(val) {
                             forced[slot] = Some(val);
                             changed = true;

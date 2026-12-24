@@ -13,11 +13,11 @@ use crate::archsim::R;
 pub type PIdx = u16;
 pub const NO_PIN: PIdx = u16::MAX;
 
-/// The 28 keys of Python's `MODELS` (its `SEQ` keys are all also `MODELS` keys).
+/// The 29 keys of Python's `MODELS` (its `SEQ` keys are all also `MODELS` keys).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelId {
     Xor3, Maj3, Xor2, Buf, Inv, Tilo, Tihi, Mux, Reg, Jk, Xnor2, Nand2, Nor2, Se2diff, Der, Ter,
-    Rg, Rec, Dx, Ler, Dr, Regs, CsaA3, CsaA2s1, CsaA2s1e, Cla, Inc, Lut,
+    Rg, Rec, Dx, Ler, Dr, Regs, CsaA3, CsaA2s1, CsaA2s1e, Cla, Inc, Lut, DtctZero,
 }
 
 impl ModelId {
@@ -33,6 +33,7 @@ impl ModelId {
             ModelId::Regs => "regs", ModelId::CsaA3 => "csa_a3", ModelId::CsaA2s1 => "csa_a2s1",
             ModelId::CsaA2s1e => "csa_a2s1e", ModelId::Cla => "cla",
             ModelId::Inc => "inc", ModelId::Lut => "lut",
+            ModelId::DtctZero => "dtct_zero",
         }
     }
     pub fn from_name(s: &str) -> Option<ModelId> {
@@ -47,19 +48,20 @@ impl ModelId {
             "regs" => ModelId::Regs, "csa_a3" => ModelId::CsaA3, "csa_a2s1" => ModelId::CsaA2s1,
             "csa_a2s1e" => ModelId::CsaA2s1e, "cla" => ModelId::Cla,
             "inc" => ModelId::Inc, "lut" => ModelId::Lut,
+            "dtct_zero" => ModelId::DtctZero,
             _ => return None,
         })
     }
 }
 
-/// The 9 keys of Python's `SEQ`, with its `CLEAR` (active-high clear pin), `ALOAD` (active-high
+/// The 10 keys of Python's `SEQ`, with its `CLEAR` (active-high clear pin), `ALOAD` (active-high
 /// async load: pin, value pin) and `CLOCK` (clock pin) tables, verbatim:
 ///   CLEAR = dr:R der:R ter:R rg:INIT reg:INIT jk:R
 ///   ALOAD = dx:(INIT,D0) regs:(INIT,SET_) ler:(R,D)
-///   CLOCK = ler,dx,dr,regs,reg,jk,rg:CLK  der,ter:CP
+///   CLOCK = ler,dx,dr,regs,reg,jk,rg,rec:CLK  der,ter:CP
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeqId {
-    Dx, Dr, Regs, Reg, Jk, Der, Ter, Rg, Ler,
+    Dx, Dr, Regs, Reg, Jk, Der, Ter, Rg, Ler, Rec,
 }
 
 impl SeqId {
@@ -67,14 +69,14 @@ impl SeqId {
         match self {
             SeqId::Dx => "dx", SeqId::Dr => "dr", SeqId::Regs => "regs", SeqId::Reg => "reg",
             SeqId::Jk => "jk", SeqId::Der => "der", SeqId::Ter => "ter", SeqId::Rg => "rg",
-            SeqId::Ler => "ler",
+            SeqId::Ler => "ler", SeqId::Rec => "rec",
         }
     }
     pub fn from_name(s: &str) -> Option<SeqId> {
         Some(match s {
             "dx" => SeqId::Dx, "dr" => SeqId::Dr, "regs" => SeqId::Regs, "reg" => SeqId::Reg,
             "jk" => SeqId::Jk, "der" => SeqId::Der, "ter" => SeqId::Ter, "rg" => SeqId::Rg,
-            "ler" => SeqId::Ler,
+            "ler" => SeqId::Ler, "rec" => SeqId::Rec,
             _ => return None,
         })
     }
@@ -140,8 +142,10 @@ pub enum MKind {
     QpIn { inp: PIdx, qp: PIdx, qn: PIdx, qn_w: u32 },
     /// update-pulse generators idle: QP = 0, QN = 1 (jk, ter)
     ZeroOne { qp: PIdx, qn: PIdx },
-    /// rec: writes a file, drives nothing — zeroes its existing DATA/DAT_BS pins
-    RecZero { pins: Vec<PIdx> },
+    /// rec without `state: true`: its existing DAT_BS/DATA pins mirror BS (0 without a BS pin)
+    Rec { bs: PIdx, pins: Vec<PIdx> },
+    /// dtct_zero (KM_DTCT_ZERO): ZERO = (D == 0)
+    DtctZero { d: PIdx, zero: PIdx },
     /// `_csa`: sum = A ^ B ^ C', carry = majority(A,B,C') << 1 | cin, with the sign copy into
     /// SUM[n]; C' is C inverted (inv) or gated by ENBL (enbl != NO_PIN)
     Csa { a: PIdx, b: PIdx, c: PIdx, enbl: PIdx, inv: bool, cin: u64, sum: PIdx, cry: PIdx, n: u32 },
@@ -227,10 +231,15 @@ pub fn run_model(k: &MKind, p: &mut [u64]) -> R<()> {
             put(p, *qp, 0);
             put(p, *qn, 1);
         }
-        MKind::RecZero { pins } => {
+        MKind::Rec { bs, pins } => {
+            let v = g(*bs);
             for &i in pins {
-                put(p, i, 0);
+                put(p, i, v);
             }
+        }
+        MKind::DtctZero { d, zero } => {
+            let v = u64::from(g(*d) == 0);
+            put(p, *zero, v);
         }
         MKind::Csa { a, b, c, enbl, inv, cin, sum, cry, n } => {
             assert!(
@@ -299,6 +308,8 @@ pub enum SKind {
     Ter { t: PIdx, r: PIdx, qp: PIdx, qn: PIdx },
     Rg { d: PIdx, init: PIdx, qp: PIdx },
     Ler { d: PIdx, r: PIdx, l: PIdx, qp: PIdx, qn: PIdx },
+    /// recorder (OUT_BUS20, OUT_BUS24: always @(negedge CLK) DATA <= BS): the stored bus on DATA and DAT_BS
+    Rec { bs: PIdx, data: PIdx, dat_bs: PIdx },
 }
 
 fn pv(p: &[u64], i: PIdx) -> u64 {
@@ -321,6 +332,7 @@ impl SKind {
             SKind::Ter { .. } => SeqId::Ter,
             SKind::Rg { .. } => SeqId::Rg,
             SKind::Ler { .. } => SeqId::Ler,
+            SKind::Rec { .. } => SeqId::Rec,
         }
     }
     pub fn qp_pin(&self) -> PIdx {
@@ -328,6 +340,14 @@ impl SKind {
             SKind::Dx { qp, .. } | SKind::Dr { qp, .. } | SKind::Regs { qp, .. }
             | SKind::Reg { qp, .. } | SKind::Jk { qp, .. } | SKind::Der { qp, .. }
             | SKind::Ter { qp, .. } | SKind::Rg { qp, .. } | SKind::Ler { qp, .. } => *qp,
+            SKind::Rec { data, .. } => *data,
+        }
+    }
+    /// A second pin that shows the stored value: the recorder's DAT_BS (no other model has one).
+    pub fn qp2_pin(&self) -> PIdx {
+        match self {
+            SKind::Rec { dat_bs, .. } => *dat_bs,
+            _ => NO_PIN,
         }
     }
     pub fn qn_pin(&self) -> PIdx {
@@ -415,13 +435,14 @@ impl SKind {
                     st
                 }
             }
+            SKind::Rec { bs, .. } => pv(p, *bs),
         }
     }
     /// The power-up source pin (read from the period's INPUTS, as arch_netlist.py does).
     pub fn powerup(&self) -> Option<PIdx> {
         match self {
             SKind::Dx { d0, .. } => Some(*d0),
-            SKind::Regs { set_, .. } => Some(*set_),
+            SKind::Regs { set_, .. } if *set_ != NO_PIN => Some(*set_), // no SET_ pin: starts at 0
             SKind::Ler { d, .. } => Some(*d),
             _ => None,
         }

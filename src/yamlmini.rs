@@ -176,9 +176,13 @@ impl<'a> P<'a> {
         }
     }
 
-    /// A block node, dispatched on the parked line: a sequence when it starts with a lone dash,
-    /// else a mapping.
+    /// A block node, dispatched on the parked line: a sequence when it starts with a lone dash, a
+    /// flow collection on its own line (`inputs:` then `  []`, as port_bench.py writes a cell
+    /// without inputs), else a mapping.
     fn block(&mut self) -> Result<Y, String> {
+        if matches!(self.peek(), Some(b'[') | Some(b'{')) {
+            return self.inline();
+        }
         let ind = self.col();
         if self.dash_ahead() {
             self.seq(ind)

@@ -159,3 +159,11 @@ s: ["ON", off, "7", 7]
     assert_eq!(s[2].as_str(), Some("7"));
     assert_eq!(s[3].as_i(), Some(7));
 }
+#[test]
+fn flow_collection_on_its_own_line() {
+    // a cell without inputs, as CarrySave tools/port_bench.py writes it
+    let y = ok("inputs:\n  []\ncells:\n  {A: {model: tihi}}\nnext: 1\n");
+    assert_eq!(y.get("inputs").unwrap().as_seq().unwrap().len(), 0);
+    assert_eq!(y.get("cells").unwrap().get("A").unwrap().ms("model"), Some("tihi"));
+    assert_eq!(y.mi("next"), Some(1));
+}
