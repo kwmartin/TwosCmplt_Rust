@@ -15,7 +15,8 @@ simulator of the SimLib structural cell YAML netlists — the Rust peer of Swift
 
 ## Running the tests
 
-    cd /home/Dropbox/programming/Rust/TwosCmplt_Lib
+From this folder. (DigRepo's copy, `twoscmplt_rust/`, holds the sources without `tests/`: there only the unit tests run.)
+
     cargo test    # library units + the shared vectors (3565 cases) + the YAML readers
                   # + the structural simulator's unit tests
 
